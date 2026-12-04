@@ -1,0 +1,42 @@
+{
+  "date": "2026-10-31",
+  "platform": "win-x64",
+  "files": [
+    {
+      "name": "node",
+      "path": "vendor/node/node.exe",
+      "version_arg": "--version",
+      "version": "v24.22.2",
+      "sha256": "1c331340fa6cac5e4294725959070a143fa0507195a78ad77eed7943f719aac9",
+      "provenance": "Official Node.js Windows x64 archive; verified against published SHA-256 on 2026-10-31.",
+      "source_url": "https://nodejs.org/dist/v24.22.2/node-v24.22.2-win-x64.zip",
+      "archive_sha256": "ca1bff5d8ead13c9f2ea404a176db46bd430704d5b5113734049fa365e7799e2",
+      "license_path": "vendor/licenses/Node-v24.22.2-LICENSE.txt",
+      "archive_member": "node-v24.22.2-win-x64/node.exe"
+    },
+    {
+      "name": "ffmpeg",
+      "path": "vendor/ffmpeg/ffmpeg.exe",
+      "version_arg": "-version",
+      "version": "ffmpeg version n9.0.2-39-g7adfbe40dc-20261030 Copyright (c) 2000-2026 the FFmpeg developers",
+      "sha256": "5de4e9879f3331dc84c20644f751d6bed814c585ec5c7221ee467f492e1f04d5",
+      "provenance": "BtbN CI run 41053493863; build scripts 5031c6f1082414e53688d39e521849905071070d; FFmpeg source 7adfbe40dcde598f93a6963d2f7b22cd75202ccc.",
+      "source_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-30-13-01/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0.zip",
+      "archive_sha256": "113db3f60d38c7f8270ea305a6742d252a780b55935810e2af6159aa175cecf3",
+      "archive_member": "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0/bin/ffmpeg.exe",
+      "license_path": "vendor/licenses/FFmpeg-GPLv3.txt"
+    },
+    {
+      "name": "ffprobe",
+      "path": "vendor/ffmpeg/ffprobe.exe",
+      "version_arg": "-version",
+      "version": "ffprobe version n9.0.2-39-g7adfbe40dc-20261030 Copyright (c) 2007-2026 the FFmpeg developers",
+      "sha256": "13517fbafcda665b0f44537537a6d40f8720a661731f4854f6632bc75d290198",
+      "provenance": "BtbN CI run 41053493863; build scripts 5031c6f1082414e53688d39e521849905071070d; FFmpeg source 7adfbe40dcde598f93a6963d2f7b22cd75202ccc.",
+      "source_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-30-13-01/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0.zip",
+      "archive_sha256": "113db3f60d38c7f8270ea305a6742d252a780b55935810e2af6159aa175cecf3",
+      "archive_member": "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0/bin/ffprobe.exe",
+      "license_path": "vendor/licenses/FFmpeg-GPLv3.txt"
+    }
+  ]
+}

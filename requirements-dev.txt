@@ -1,0 +1,5 @@
+# Approved setup baseline, 2026-10-31. Update deliberately and verify behavior.
+PySide6==6.12.0
+PyInstaller==6.22.3
+yt-dlp==2026.8.19
+yt-dlp-ejs==0.8.0

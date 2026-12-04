@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>VideoDownloader</title>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#386bff"/>
+  <path d="M104 55H152Q160 55 160 63V121H188Q198 121 191 129L135 193Q128 201 121 193L65 129Q58 121 68 121H96V63Q96 55 104 55Z" fill="#ffffff"/>
+  <path d="M116 75Q112 73 112 78V107Q112 112 116 110L141 95Q145 92.5 141 90Z" fill="#386bff"/>
+</svg>

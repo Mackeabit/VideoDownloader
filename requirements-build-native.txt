@@ -1,0 +1,3 @@
+# Optional maintainer-only build tool. Windows x64 / CPython 3.14.
+# Install into an approved temporary target directory; never into the app ZIP.
+Cython==3.3.0 --hash=sha256:51999fb834365721b6c7f689cf6e2ec7c8667aae783df9eb5e589c290a414d9c

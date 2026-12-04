@@ -1,0 +1,4 @@
+# Files whose exact bytes are pinned by SHA-256 (fonts and third-party notices):
+# never convert line endings on checkout.
+assets/fonts/** -text
+vendor/** -text

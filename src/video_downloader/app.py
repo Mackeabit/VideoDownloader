@@ -1,0 +1,224 @@
+"""Single-URL CLI and the native -> generic -> page -> browser extraction order."""
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+from pathlib import Path
+import re
+import sys
+from urllib.parse import parse_qs
+
+from .config import hostname, load_settings, validate_url
+from .discovery import PageDiscovery
+from .engine import YtDlpEngine, verify_media
+from .errors import DownloadFailure, redact
+from .rendered import RenderUnavailable, RenderedDiscovery
+
+
+ROUTES = {"native": "기본 추출", "generic": "일반 추출", "discovered": "페이지 분석 추출",
+          "rendered": "브라우저 분석 추출"}
+# Discovered addresses are guesses; at most this many are tried per page and route.
+MAX_TRIED_CANDIDATES = 4
+CANDIDATE_ROUTES = {"discovered", "rendered"}
+
+
+def output_stem(url, settings, *, preserve_existing=False):
+    parsed = validate_url(url)
+    host = hostname(parsed.hostname)
+    hashed = host[:70].replace(":", "-") + "-" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    suffix = f"-h{settings.max_height}" if settings.max_height else ""
+    # Keep generic names already used by complete, partial or format files.
+    if preserve_existing and any(settings.output_dir.glob(hashed + suffix + ".*")):
+        return hashed + suffix
+    # Recognize existing legacy files without applying their ambiguous naming
+    # convention to new URLs. New pages keep distinct full-URL hashes.
+    match = re.fullmatch(r"/(?:videos?|movie)/(\d+)(?:/.*)?", parsed.path)
+    if match:
+        legacy = host.removeprefix("www.").removesuffix(".com")[:70].replace(":", "-") + "-" + match.group(1)
+        stem = legacy if preserve_existing and any(settings.output_dir.glob(legacy + suffix + ".*")) else hashed
+    else:
+        youtube_id = None
+        if host == "youtube.com" or host.endswith(".youtube.com"):
+            youtube_id = parsed.path.split("/")[2] if re.fullmatch(r"/(?:shorts|embed)/[\w-]{11}/?", parsed.path) else parse_qs(parsed.query).get("v", [None])[0]
+        elif host == "youtu.be":
+            youtube_id = parsed.path.strip("/")
+        if youtube_id and re.fullmatch(r"[a-zA-Z0-9_-]{11}", youtube_id):
+            stem = "youtube-" + youtube_id
+        else:
+            stem = hashed
+    return stem + suffix
+
+
+@dataclass(frozen=True)
+class Result:
+    path: Path
+    route: str
+    media: object
+    existing: bool
+
+
+def advertises_audio(info):
+    """True when the extractor reported at least one format with a known audio codec."""
+    formats = [item for item in (info.get("formats") or [info]) if isinstance(item, dict)]
+    return any(item.get("acodec") not in (None, "none") for item in formats)
+
+
+def over_height_cap(error, settings):
+    """yt-dlp found formats, but every known height is above max_height."""
+    return settings.max_height is not None and "requested format is not available" in error.detail.lower()
+
+
+def height_cap_failure():
+    return DownloadFailure("config", "설정한 최대 세로 해상도 이하의 영상 형식이 없습니다. 화질 상한을 높이거나 해제하세요.")
+
+
+# A discovered candidate is only a guess; these failures move on to the next one.
+CANDIDATE_TOLERATED = {"extraction", "unsupported", "access", "network", "authentication", "protected", "input"}
+FAILURE_PRIORITY = ("protected", "authentication", "access", "network")
+
+
+def run_download(url, settings, *, engine=None, discovery=None, rendered=None, verify=verify_media, notify=print,
+                 event=None, check_cancel=None):
+    event = event or (lambda **data: None)
+    check_cancel = check_cancel or (lambda: None)
+    check_cancel()
+    validate_url(url)
+    # File discovery belongs only to the supervised worker, never queue/UI keys.
+    stem = output_stem(url, settings, preserve_existing=True)
+    engine = engine if engine is not None else YtDlpEngine(settings, stem, notify, event, check_cancel)
+    discovery = discovery if discovery is not None else PageDiscovery()
+    rendered = rendered if rendered is not None else RenderedDiscovery()
+    settings.output_dir.mkdir(parents=True, exist_ok=True)
+    failures = []
+    candidate_errors = []
+    capped = []
+
+    def attempt(route, source, headers=None, title=None, cookies=()):
+        check_cancel()
+        event(type="phase", phase="extracting", route=route, detail=ROUTES[route] + " 시도 중...")
+        notify(ROUTES[route] + " 시도 중...")
+        with engine.open(route, headers=headers, cookies=cookies) as session:
+            try:
+                info = session.extract(source)
+            except DownloadFailure as error:
+                tolerated = CANDIDATE_TOLERATED if route in CANDIDATE_ROUTES else {"extraction", "unsupported"}
+                if error.category not in tolerated:
+                    raise
+                if route not in CANDIDATE_ROUTES and over_height_cap(error, settings):
+                    capped.append(route)
+                if route in CANDIDATE_ROUTES:
+                    candidate_errors.append(error)
+                failures.append(f"{ROUTES[route]}: {error.detail}")
+                notify(f"{ROUTES[route]} 실패: {error.detail}")
+                return None
+            if title:
+                info["title"] = title
+            require_audio = advertises_audio(info)
+            # Reuse only final media names, never format intermediates or .part files.
+            check_cancel()
+            event(type="metadata", title=redact(info.get("title", stem)), extractor=info.get("extractor", route))
+            existing = next((settings.output_dir / f"{stem}.{ext}" for ext in (settings.container, "mp4", "mkv", "webm", "mov", "m4v") if (settings.output_dir / f"{stem}.{ext}").is_file()), None)
+            path = existing.resolve() if existing else session.download(info)
+            if not path.is_relative_to(settings.output_dir.resolve()):
+                raise DownloadFailure("filesystem", "완료 경로가 선택한 저장 폴더를 벗어났습니다.")
+            notify("완료 파일의 영상·음성을 검사합니다.")
+            check_cancel()
+            event(type="phase", phase="verifying", detail="완료 파일의 영상·음성을 검사합니다.")
+            media = verify(path, decode=settings.verify_decode, require_audio=require_audio)
+            check_cancel()
+            if settings.max_height is not None and media.height > settings.max_height:
+                raise DownloadFailure("verification", "완료 파일이 지정한 max_height 상한을 초과합니다. 파일은 보존합니다.")
+            return Result(path, route, media, existing is not None)
+
+    for route in ("native", "generic"):
+        result = attempt(route, url)
+        if result is not None:
+            return result
+    if capped:
+        # The page was understood; its formats only exceed the cap. Page discovery
+        # would find the same media without height information and bypass the cap.
+        raise height_cap_failure()
+    check_cancel()
+    detail = "페이지와 내장 플레이어에서 영상 주소를 찾습니다."
+    event(type="phase", phase="extracting", route="discovered", detail=detail)
+    notify(detail)
+    try:
+        candidates = discovery.discover(url, settings)
+    except DownloadFailure as error:
+        if error.category in {"runtime", "config"}:
+            raise
+        candidate_errors.append(error)
+        failures.append("페이지 분석: " + error.detail)
+        candidates = []
+    if not candidates and not candidate_errors:
+        failures.append("페이지 분석: 페이지와 내장 플레이어에서 영상 주소를 찾지 못했습니다.")
+    tried = set()
+    for candidate in candidates[:MAX_TRIED_CANDIDATES]:
+        tried.add(candidate.url)
+        result = attempt("discovered", candidate.url, candidate.headers, candidate.title, candidate.cookies)
+        if result is not None:
+            return result
+    # Players that build their address in JavaScript: let a hidden browser run the page.
+    check_cancel()
+    detail = "브라우저로 페이지를 열어 플레이어의 영상 요청을 찾습니다."
+    event(type="phase", phase="extracting", route="rendered", detail=detail)
+    notify(detail)
+    try:
+        found = [item for item in rendered.discover(url, settings, check_cancel) if item.url not in tried]
+    except RenderUnavailable as error:
+        failures.append(f"브라우저 분석: {error}")
+        found = []
+    except DownloadFailure as error:
+        if error.category in {"runtime", "config"}:
+            raise
+        candidate_errors.append(error)
+        failures.append("브라우저 분석: " + error.detail)
+        found = []
+    else:
+        if not found:
+            failures.append("브라우저 분석: 플레이어가 영상 주소를 요청하지 않았습니다.")
+    for candidate in found[:MAX_TRIED_CANDIDATES]:
+        result = attempt("rendered", candidate.url, candidate.headers, candidate.title, candidate.cookies)
+        if result is not None:
+            return result
+    category = next((name for name in FAILURE_PRIORITY if any(error.category == name for error in candidate_errors)), "unsupported")
+    raise DownloadFailure(category, "사용 가능한 추출 경로가 없습니다.\n" + "\n".join(failures))
+
+
+def parser():
+    result = argparse.ArgumentParser(description="URL 하나를 기본 → 일반 → 페이지 분석 → 브라우저 분석 추출 순서로 다운로드합니다.")
+    result.add_argument("url", help="HTTP(S) 영상 URL")
+    result.add_argument("-o", "--output", dest="output_dir", help="저장 폴더 (기본: 다운로드 폴더\\VideoDownloader)")
+    result.add_argument("--config", type=Path, help="global 및 profiles 설정 JSON")
+    result.add_argument("--max-height", type=int, help="세로 해상도 상한 (예: 1080)")
+    result.add_argument("--container", choices=("mp4", "mkv", "webm"), help="병합 컨테이너 선호")
+    result.add_argument("--retries", type=int, help="각 엔진 요청 재시도 횟수 (0~10)")
+    result.add_argument("--timeout", type=float, help="요청 제한 시간 (1~120초)")
+    result.add_argument("--verify-decode", action=argparse.BooleanOptionalAction, default=None, help="FFmpeg 전체 영상·음성 검사")
+    return result
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        settings = load_settings(args.url, args.config, {k: getattr(args, k) for k in ("output_dir", "max_height", "container", "retries", "timeout", "verify_decode")})
+        print("기존 완료 파일을 유지하며, 중단된 부분 파일은 이어받습니다.")
+        result = run_download(args.url, settings)
+        media = result.media
+        state = "기존 파일 확인 완료" if result.existing else "다운로드 완료"
+        print(f"{state} ({ROUTES[result.route]}): {result.path}")
+        print(f"{media.width}×{media.height} · {media.duration:.1f}초 · {media.size / 1_000_000:.1f} MB · " + ("음성 포함" if media.audio else "음성 없는 영상"))
+        return 0
+    except DownloadFailure as error:
+        print(f"실패 [{error.category}]: {error.detail}", file=sys.stderr)
+        return 2 if error.category in {"input", "config"} else 3 if error.category == "runtime" else 1
+    except OSError as error:
+        print("실패 [filesystem]: " + redact(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("중단했습니다. 기존 영상과 이어받기용 부분 파일을 유지합니다.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
