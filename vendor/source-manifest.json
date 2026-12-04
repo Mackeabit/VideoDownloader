@@ -1,6 +1,6 @@
 {
-  "application_version": "1.2.0",
-  "date": "2026-11-01",
+  "application_version": "1.2.1",
+  "date": "2026-12-05",
   "status": "corresponding source set collected and provenance checked; independent upstream rebuild not performed",
   "python_binary_version": "3.14.10",
   "binary_publication_status": "Requires matching source assets and recorded final acceptance; see docs/PUBLIC_RELEASE.md",
@@ -41,6 +41,15 @@
       "metadata_url": "https://pypi.org/pypi/certifi/2026.10.23/json"
     },
     {
+      "component": "cffi",
+      "version": "2.1.1",
+      "file": "cffi-2.1.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz",
+      "sha256": "dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be",
+      "bytes": 530807,
+      "metadata_url": "https://pypi.org/pypi/cffi/2.1.1/json"
+    },
+    {
       "component": "charset-normalizer",
       "version": "3.5.2",
       "file": "charset_normalizer-3.5.2.tar.gz",
@@ -48,6 +57,15 @@
       "sha256": "39de2a259fc954455c57274dc94c79d5842774e1247a016aff30bc0efed0f4ef",
       "bytes": 172659,
       "metadata_url": "https://pypi.org/pypi/charset-normalizer/3.5.2/json"
+    },
+    {
+      "component": "curl_cffi",
+      "version": "0.17.0",
+      "file": "curl_cffi-0.17.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/96/4c/69074f9797d83a5401b3c6bc58c5de5aad6d1a085d0497b87a093a152e87/curl_cffi-0.17.0.tar.gz",
+      "sha256": "31ee8500d06d6502ce1ec0b7ded1c5aa8e8f3401bbe37ccd78d6153d859d8f3c",
+      "bytes": 282294,
+      "metadata_url": "https://pypi.org/pypi/curl-cffi/0.17.0/json"
     },
     {
       "component": "idna",
@@ -75,6 +93,15 @@
       "sha256": "3ff6c5d8b43e8c37bb6e6dd5085658d658a7a0bdcd20b6a07b1fcfc1c4e9d632",
       "bytes": 76008,
       "metadata_url": "https://pypi.org/pypi/pefile/2024.8.26/json"
+    },
+    {
+      "component": "pycparser",
+      "version": "3.12",
+      "file": "pycparser-3.12.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/cb/27/eeb9f307bf07060f3d9f9aa0fb8c15b01bdfded0a941e4b2719c7f94cacd/pycparser-3.12.tar.gz",
+      "sha256": "f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6",
+      "bytes": 158785,
+      "metadata_url": "https://pypi.org/pypi/pycparser/3.12/json"
     },
     {
       "component": "pycryptodomex",
@@ -150,12 +177,12 @@
     },
     {
       "component": "yt-dlp",
-      "version": "2026.8.19",
-      "file": "yt_dlp-2026.8.19.tar.gz",
-      "url": "https://files.pythonhosted.org/packages/1e/e0/832fa4ca334b766a06933a196066edc3dba37cdb6f14cd98d59bcc69a4b4/yt_dlp-2026.8.19.tar.gz",
-      "sha256": "9e213e48cea35c66b378e4447903f118f6392a5fa380a2b6d7070ec86f4e0af1",
-      "bytes": 3052025,
-      "metadata_url": "https://pypi.org/pypi/yt-dlp/2026.8.19/json"
+      "version": "2026.11.23",
+      "file": "yt_dlp-2026.11.23.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/c4/5a/1b6b13c8bf553841e7deaf204105dc63d4765aca9143def73a130da228c1/yt_dlp-2026.11.23.tar.gz",
+      "sha256": "1db83772a8de7855a2dab551a94d7f617c88629dfdf506531c06b369b47f88a4",
+      "bytes": 3051332,
+      "metadata_url": "https://pypi.org/pypi/yt-dlp/2026.11.23/json"
     },
     {
       "component": "yt-dlp-ejs",
@@ -200,6 +227,96 @@
       "bytes": 24240392,
       "sha256": "de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032",
       "verification": "SHA256 from the official Python 3.14.10 release page"
+    },
+    {
+      "component": "curl-impersonate",
+      "version": "v2.3.1",
+      "file": "curl-impersonate/curl-impersonate-2.3.1.tar.gz",
+      "url": "https://github.com/lexiforest/curl-impersonate/archive/refs/tags/v2.3.1.tar.gz",
+      "bytes": 268217,
+      "sha256": "7ba6eb87aefa6fb5c0974945e84783bf55faed0d08c70972e3f2807125264451",
+      "verification": "GitHub tag v2.3.1 (commit 98de20ee6b6ca6f755d59bc502f819079a3c94ac) archive; patches and build files for libcurl-impersonate"
+    },
+    {
+      "component": "curl",
+      "version": "8.23.0",
+      "file": "curl-impersonate/curl-curl-8_23_0.tar.gz",
+      "url": "https://github.com/curl/curl/archive/curl-8_23_0.tar.gz",
+      "bytes": 3750602,
+      "sha256": "d0605d5883124ef5ae64c6d2b307e1417c482b362583b57491fdf37d9a99a792",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "BoringSSL",
+      "version": "156c7b75ae9b8c3b3f847acf264f17594c3859fb",
+      "file": "curl-impersonate/boringssl-156c7b75ae9b8c3b3f847acf264f17594c3859fb.zip",
+      "url": "https://github.com/google/boringssl/archive/156c7b75ae9b8c3b3f847acf264f17594c3859fb.zip",
+      "bytes": 80313844,
+      "sha256": "450e169b284697c6eafe523cb7679f4221fbe1a0993f773a566c33b188762844",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "nghttp2",
+      "version": "1.63.0",
+      "file": "curl-impersonate/nghttp2-1.63.0.tar.bz2",
+      "url": "https://github.com/nghttp2/nghttp2/releases/download/v1.63.0/nghttp2-1.63.0.tar.bz2",
+      "bytes": 2012107,
+      "sha256": "607b174554d22a828bc532d1d734fe0f729b5d5ed207f2f12e96a62e83f29c55",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "ngtcp2",
+      "version": "1.20.0",
+      "file": "curl-impersonate/ngtcp2-1.20.0.tar.bz2",
+      "url": "https://github.com/ngtcp2/ngtcp2/releases/download/v1.20.0/ngtcp2-1.20.0.tar.bz2",
+      "bytes": 898205,
+      "sha256": "871ec97ad86803cf312901b0c393b0ee70163e25a87c9b2894d1234341ce4e97",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "nghttp3",
+      "version": "1.15.0",
+      "file": "curl-impersonate/nghttp3-1.15.0.tar.bz2",
+      "url": "https://github.com/ngtcp2/nghttp3/releases/download/v1.15.0/nghttp3-1.15.0.tar.bz2",
+      "bytes": 519681,
+      "sha256": "c6c491a52804814098e446630e6efc459afc0d3da7952ffe6cbdc0b3f99b2b62",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "zlib",
+      "version": "1.3.1",
+      "file": "curl-impersonate/zlib-1.3.1.tar.gz",
+      "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+      "bytes": 1512791,
+      "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "zstd",
+      "version": "1.5.7",
+      "file": "curl-impersonate/zstd-1.5.7.tar.gz",
+      "url": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+      "bytes": 2434947,
+      "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "brotli (C library)",
+      "version": "1.2.1",
+      "file": "curl-impersonate/brotli-v1.2.1.tar.gz",
+      "url": "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz",
+      "bytes": 646598,
+      "sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
+    },
+    {
+      "component": "c-ares",
+      "version": "1.34.9",
+      "file": "curl-impersonate/c-ares-1.34.9.tar.gz",
+      "url": "https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz",
+      "bytes": 1083895,
+      "sha256": "9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f",
+      "verification": "SHA256 pinned in curl-impersonate v2.3.1 CMakeLists.txt (build of the libcurl-impersonate DLL bundled in the curl_cffi 0.17.0 wheel)"
     },
     {
       "component": "10-glib",
@@ -3181,8 +3298,8 @@
     {
       "component": "Source provenance and build metadata",
       "file": "python-sources.json",
-      "sha256": "0ae4b6a816d085dda5150d3279e35bc96a157485f172550d5e96c97ce9420056",
-      "bytes": 7739
+      "sha256": "8e8ffacc9d9227bcb91fc67133ced6d543cf59e23e77a1ad64f97c8500796414",
+      "bytes": 8989
     },
     {
       "component": "Source provenance and build metadata",

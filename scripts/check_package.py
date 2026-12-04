@@ -72,6 +72,14 @@ def main():
     with (bundle / '_internal/tools/render_probe.exe').open('rb') as stream:
         assert hashlib.file_digest(stream, 'sha256').hexdigest() == probe_receipt['exe_sha256']
     assert (bundle / '_internal/notices/webview2/WebView2-SDK-LICENSE.txt').is_file()
+    # libcurl-impersonate (inside the curl_cffi wheel) must be the recorded official build, with its license texts.
+    curl_notices = bundle / '_internal/notices/runtime/curl-impersonate-v2.3.1'
+    curl_provenance = json.loads((curl_notices / 'provenance.json').read_text(encoding='utf-8'))
+    curl_dlls = list((bundle / '_internal/curl_cffi.libs').glob('libcurl-impersonate-*.dll'))
+    assert len(curl_dlls) == 1, curl_dlls
+    with curl_dlls[0].open('rb') as stream:
+        assert hashlib.file_digest(stream, 'sha256').hexdigest() == curl_provenance['dll_sha256']
+    assert {'LICENSE', 'LICENSE_CURL', 'LICENSE_BORINGSSL'} <= {p.name for p in curl_notices.iterdir()}
     qt = bundle / '_internal/PySide6'
     assert {p.name for p in qt.glob('Qt6*.dll')} == {'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll'}
     assert {p.relative_to(qt / 'plugins').as_posix() for p in (qt / 'plugins').rglob('*.dll')} == {

@@ -1,3 +1,3 @@
 """Local video downloader: native, generic and page-discovery extraction without site-specific code."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

@@ -2,7 +2,7 @@
 
 Windows x64용 한국어 영상 다운로드 앱입니다. 로그인이 필요 없는 페이지의 공개 영상을 받습니다. 여러 링크를 대기열에 모아 차례로 저장하고, 화질 선택·음성만 MP3로 받기·취소·재시도·이어받기를 지원합니다.
 
-**[⬇ Windows 64비트 다운로드 · v1.2.0 무설치 ZIP](https://github.com/Mackeabit/VideoDownloader/releases/download/v1.2.0/VideoDownloader-1.2.0-win-x64.zip)**
+**[⬇ Windows 64비트 다운로드 · v1.2.1 무설치 ZIP](https://github.com/Mackeabit/VideoDownloader/releases/download/v1.2.1/VideoDownloader-1.2.1-win-x64.zip)**
 
 [최신 릴리스](https://github.com/Mackeabit/VideoDownloader/releases/latest) · [사용 안내](docs/USER_GUIDE.md) · [문제 제보](https://github.com/Mackeabit/VideoDownloader/issues/new/choose)
 
@@ -12,7 +12,7 @@ Windows x64용 한국어 영상 다운로드 앱입니다. 로그인이 필요 �
 
 ## 사용하기
 
-[Releases](https://github.com/Mackeabit/VideoDownloader/releases/latest)에서 **VideoDownloader-1.2.0-win-x64.zip**을 받으세요. 같은 릴리스의 `source`·`third-party-sources` ZIP은 앱과 외부 구성요소의 대응 소스입니다. 앱 실행에는 필요하지 않습니다.
+[Releases](https://github.com/Mackeabit/VideoDownloader/releases/latest)에서 **VideoDownloader-1.2.1-win-x64.zip**을 받으세요. 같은 릴리스의 `source`·`third-party-sources` ZIP은 앱과 외부 구성요소의 대응 소스입니다. 앱 실행에는 필요하지 않습니다.
 
 1. 배포 ZIP **전체**를 원하는 폴더에 풉니다.
 2. `VideoDownloader.exe`를 실행합니다. 옆의 `_internal` 폴더도 필요합니다.
@@ -21,7 +21,7 @@ Windows x64용 한국어 영상 다운로드 앱입니다. 로그인이 필요 �
 
 관리자 권한이나 설치 프로그램은 필요하지 않습니다. 업데이트할 때는 실행 중인 앱을 닫고 새 ZIP을 다른 폴더에 푸세요. 기존 대기열과 설정을 이어서 사용합니다. [자세한 사용 안내](docs/USER_GUIDE.md)
 
-현재 버전은 **1.2.0**입니다. 실행 파일의 전자서명과 자동 업데이트는 포함하지 않습니다. 배포 파일의 SHA-256은 릴리스의 `SHA256SUMS.txt`로 확인할 수 있습니다. [변경 사항과 검증 범위](docs/PUBLIC_RELEASE.md)
+현재 버전은 **1.2.1**입니다. 실행 파일의 전자서명과 자동 업데이트는 포함하지 않습니다. 배포 파일의 SHA-256은 릴리스의 `SHA256SUMS.txt`로 확인할 수 있습니다. [변경 사항과 검증 범위](docs/PUBLIC_RELEASE.md)
 
 ## 기능과 범위
 

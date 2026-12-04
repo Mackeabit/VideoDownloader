@@ -1,0 +1,13 @@
+{
+  "component": "libcurl-impersonate",
+  "version": "v2.3.1",
+  "shipped_as": "_internal/curl_cffi.libs/libcurl-impersonate-ae864b926b0a86bfa3b18a664407a1ab.dll (from the curl_cffi 0.17.0 win_amd64 wheel, renamed by delvewheel)",
+  "dll_sha256": "ae864b926b0a86bfa3b18a664407a1abb71c31a30c317d938f8c88537d044e45",
+  "identical_to": {
+    "release_asset": "https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.1/libcurl-impersonate-v2.3.1.x86_64-win32.tar.gz",
+    "release_asset_sha256": "22753b8eaeb2d69fa4272e0b8282106e6d411195e6515399a21767c26750a64c",
+    "file_in_asset": "lib/libcurl-impersonate.dll"
+  },
+  "source": "https://github.com/lexiforest/curl-impersonate/tree/v2.3.1 (commit 98de20ee6b6ca6f755d59bc502f819079a3c94ac); the curl, BoringSSL, nghttp2, ngtcp2, nghttp3, zlib, zstd, brotli and c-ares archives pinned in its CMakeLists.txt are in the release source parts under sources/curl-impersonate/",
+  "licenses": "LICENSE* files in this folder, copied unmodified from the release asset above"
+}

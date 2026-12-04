@@ -10,10 +10,10 @@ VideoDownloader의 자체 코드(Python 소스, C++ 페이지 분석 도우미, 
 
 ## 소스 자료 내려받기
 
-[v1.2.0 릴리스](https://github.com/Mackeabit/VideoDownloader/releases/tag/v1.2.0)에서 실행 ZIP과 함께 다음 자료를 제공합니다.
+[v1.2.1 릴리스](https://github.com/Mackeabit/VideoDownloader/releases/tag/v1.2.1)에서 실행 ZIP과 함께 다음 자료를 제공합니다.
 
-- `VideoDownloader-1.2.0-source.zip`: 이 버전의 앱 소스. 같은 내용은 저장소의 `v1.2.0` 태그에도 있습니다.
-- `VideoDownloader-1.2.0-third-party-sources-01.zip`, `VideoDownloader-1.2.0-third-party-sources-02.zip`: 외부 구성요소의 대응 소스
+- `VideoDownloader-1.2.1-source.zip`: 이 버전의 앱 소스. 같은 내용은 저장소의 `v1.2.1` 태그에도 있습니다.
+- `VideoDownloader-1.2.1-third-party-sources-01.zip`, `VideoDownloader-1.2.1-third-party-sources-02.zip`: 외부 구성요소의 대응 소스
 - `source-manifest.json`, `source-file-inventory.json`, `application-source-inventory.json`
 - 파일 검증용 `SHA256SUMS.txt`
 
@@ -27,6 +27,7 @@ VideoDownloader의 자체 코드(Python 소스, C++ 페이지 분석 도우미, 
 - **FFmpeg·ffprobe**: 별도 명령줄 프로그램으로 실행합니다. 포함된 BtbN 빌드는 GPLv3 설정이며 nonfree 옵션을 사용하지 않습니다. 대응 소스에는 정확한 FFmpeg 리비전, 빌드 스크립트, 패치와 정적으로 연결된 의존성이 포함됩니다.
 - **certifi**: MPL-2.0 고지와 해당 버전 대응 소스를 제공합니다.
 - **yt-dlp·yt-dlp-ejs**: Python 패키지에 적용되는 Unlicense 및 MIT·ISC 고지를 유지합니다.
+- **curl_cffi·libcurl-impersonate**: yt-dlp의 브라우저 방식 요청에 사용합니다. curl_cffi 0.17.0(MIT)과 함께 배포되는 `libcurl-impersonate` v2.3.1 DLL은 공식 Windows x64 빌드를 수정 없이 담습니다. 이 DLL에 포함된 curl, BoringSSL, nghttp2, ngtcp2, nghttp3, zlib, zstd, brotli, c-ares의 라이선스 원문과 DLL의 SHA-256 기록은 `_internal/notices/runtime/curl-impersonate-v2.3.1`에 있습니다. 해당 버전의 curl-impersonate 소스와 고정된 의존성 소스는 외부 소스 ZIP의 `sources/curl-impersonate`에 있습니다.
 - **Python·Node**: 각각 PSF·MIT 및 함께 제공되는 외부 구성요소 약관을 적용합니다.
 - **Microsoft WebView2 SDK 1.0.4370.26**: 브라우저 분석 도우미 `render_probe.exe`에 정적 로더(`WebView2LoaderStatic.lib`)를 연결합니다. Microsoft의 BSD 3조항형 라이선스와 NOTICE(ANTLR 3, StringTemplate 4)는 `_internal/notices/webview2`에 포함됩니다. WebView2 Runtime 자체는 앱에 포함하지 않고 Windows에 설치된 런타임을 사용합니다.
 - **PyInstaller 부트로더**: 부트로더 예외가 포함된 라이선스를 적용합니다.
