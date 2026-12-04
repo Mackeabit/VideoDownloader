@@ -17,7 +17,7 @@ from PySide6.QtGui import QFont, QFontInfo, QRawFont
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPlainTextEdit
 
 from .config import Settings
-from .engine import verify_media
+from .engine import verify_media, verify_mp3
 from .errors import DownloadFailure
 from .gui import MainWindow
 from .queue import QueueController
@@ -75,6 +75,10 @@ def run(app, root):
         content = source.read_bytes()
         expected = hashlib.sha256(content).hexdigest()
         result["fixture_bytes"] = len(content)
+        silent_source = root / "silent.mp4"
+        process = command([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-an", "-movflags", "+faststart", str(silent_source)], timeout=40)
+        assert process.returncode == 0, process.stderr
+        silent_content = silent_source.read_bytes()
         import yt_dlp_ejs.yt.solver
         resources = importlib.resources.files(yt_dlp_ejs.yt.solver)
         result["ejs"] = {}
@@ -118,6 +122,13 @@ def run(app, root):
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
+                        return
+                    if self.path == "/silent.mp4":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Content-Length", str(len(silent_content)))
+                        self.end_headers()
+                        self.wfile.write(silent_content)
                         return
                     if self.path == "/stall.mp4":
                         time.sleep(12)
@@ -256,9 +267,11 @@ def run(app, root):
         entries = intake.store.entries
         assert [e.status for e in entries] == ["ready", "ready", "failed"]
         known = dialog.row(entries[0].id).quality
-        assert [known.itemText(i) for i in range(known.count())] == ["최고 화질 (360p)"] and known.currentData() is None
+        # A plain file does not say whether it has audio, so MP3 is offered and checked after download.
+        assert [known.itemText(i) for i in range(known.count())] == ["최고 화질 (360p)", "", "MP3 · 음성만"]
+        assert known.currentData() is None
         unknown = dialog.row(entries[1].id).quality
-        assert [unknown.itemText(i) for i in range(unknown.count())] == ["원본 (해상도 정보 없음)"]
+        assert [unknown.itemText(i) for i in range(unknown.count())] == ["원본 (해상도 정보 없음)", "", "MP3 · 음성만"]
         assert "404" in entries[2].reason
         assert dialog.admit_button.isEnabled() and set(dialog.row(entries[2].id).buttons) == {"retry", "remove"}
         dialog.grab().save(str(root / "intake.png"))
@@ -301,30 +314,60 @@ def run(app, root):
         assert worker is not None
         window.start_downloads()
         assert controller.process is worker, "A second start must not launch another worker"
-        idle_loop = QEventLoop()
-        idle_poll = QTimer()
-        idle_deadline = time.monotonic() + 60
-        idle_poll.timeout.connect(lambda: (controller.active is None and not controller.running
-                                           and not intake.task.running or time.monotonic() > idle_deadline)
-                                  and idle_loop.quit())
-        idle_poll.start(20)
-        idle_loop.exec()
-        idle_poll.stop()
-        assert time.monotonic() < idle_deadline, "Admitted download timeout"
+
+        def wait_idle(message):
+            idle_loop = QEventLoop()
+            idle_poll = QTimer()
+            idle_deadline = time.monotonic() + 60
+            idle_poll.timeout.connect(lambda: (controller.active is None and not controller.running
+                                               and not intake.task.running or time.monotonic() > idle_deadline)
+                                      and idle_loop.quit())
+            idle_poll.start(20)
+            idle_loop.exec()
+            idle_poll.stop()
+            assert time.monotonic() < idle_deadline, message
+        wait_idle("Admitted download timeout")
         assert admitted.state == "completed", admitted.detail
         assert hashlib.sha256(Path(admitted.path).read_bytes()).hexdigest() == expected
         assert [j.id for j in controller.jobs] == [admitted.id]
         still = intake.store.entries
         assert len(still) == 1 and still[0].status == "ready" and dialog.isVisible()
-        dialog.row(still[0].id).button("remove").click()
+        # 모두 MP3로 switches every row (and back); then MP3 is chosen in this row's quality list.
+        song = dialog.row(still[0].id)
+        dialog.mp3_button.click()
+        assert intake.store.entries[0].mp3 and song.quality.currentData() == "mp3"
+        assert dialog.mp3_button.text() == "모두 영상으로"
+        dialog.mp3_button.click()
+        assert not intake.store.entries[0].mp3 and song.quality.currentData() is None
+        song.quality.setCurrentIndex(song.quality.count() - 1)
+        assert intake.store.entries[0].mp3 and "MP3" in song.detail.full
+        dialog.grab().save(str(root / "intake-mp3.png"))
+        song.button("admit").click()
         assert not intake.store.entries and not dialog.isVisible()
+        mp3_job = controller.jobs[-1]
+        assert mp3_job.settings.get("audio_format") == "mp3" and mp3_job.settings["max_height"] is None
+        wait_idle("MP3 download timeout")
+        assert mp3_job.state == "completed", mp3_job.detail
+        mp3_path = Path(mp3_job.path)
+        mp3 = asdict(verify_mp3(mp3_path, decode=True))
+        assert mp3_path.suffix == ".mp3" and abs(mp3["duration"] - 8) < 0.5, mp3
+        tags = command([tool("ffprobe"), "-v", "error", "-show_entries", "format_tags=title:stream=codec_name,bit_rate",
+                        "-of", "json", str(mp3_path)], timeout=20)
+        probe = json.loads(tags.stdout)
+        # The tag is the title shown in the list (yt-dlp names page videos "<page title> (1)").
+        assert probe["format"]["tags"]["title"] == mp3_job.title and mp3_job.title.startswith("검증용 영상"), probe
+        assert [s["codec_name"] for s in probe["streams"]] == ["mp3"] and int(probe["streams"][0]["bit_rate"]) == 192000, probe
+        leftovers = [p.name for p in mp3_path.parent.iterdir() if ".source." in p.name or p.suffix == ".part"]
+        assert not leftovers, leftovers
+        result["mp3"] = {"all_rows_toggle": True, "quality_list_choice": True, "media": mp3,
+                         "bit_rate": 192000, "title_tag": True, "no_intermediate_left": True}
         result["intake"] = {"best_quality_preselected": True, "only_found_qualities_offered": True,
             "unknown_original_only": True, "partial_admission": True, "failed_reason_persisted": True,
             "row_reanalysis": True, "window_closes_when_empty": True,
             "admitted_while_analyzing_downloaded_once": True}
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         # Retain the separate runtime failure/cancel/resume fixture identities.
-        assert controller.remove_selected({admitted.id}) == 1
+        assert controller.remove_selected({admitted.id, mp3_job.id}) == 2
         controller.add([base + path for path in ("/fast.html", "/missing.mp4", "/slow.html")],
                        {"output_dir": str(root / "저장 영상"), "max_height": 720})
         assert controller.add([base + "/fast.html"], controller.jobs[0].settings) == 0
@@ -454,6 +497,20 @@ def run(app, root):
                     assert controller.jobs[-1].state == "failed"
                     assert not list((root / "quality cap").glob("*.mp4"))
                     result["quality_cap_enforced"] = True
+                    # MP3 of a file that turns out to have no audio: a clear failure, nothing left behind.
+                    controller.add([base + "/silent.mp4"], {"output_dir": str(root / "무음 MP3"), "audio_format": "mp3", "retries": 0})
+                    phase[0] = "silent-mp3"
+                    controller.start()
+                elif phase[0] == "silent-mp3" and controller.active is None and not controller.running:
+                    job = controller.jobs[-1]
+                    assert job.state == "failed" and job.detail.startswith("[no_audio]"), job.detail
+                    folder = root / "무음 MP3"
+                    assert not folder.exists() or not any(folder.iterdir()), list(folder.iterdir())
+                    window.refresh()
+                    assert "음성이 없습니다" in window.row("job", job.id).detail.full
+                    result["mp3_without_audio"] = {"state": job.state, "category": "no_audio", "files_left": 0}
+                    # Keep the existing selected-removal fixture's row identities.
+                    assert controller.remove_selected({job.id}) == 1
                     controller.add([base + "/unknown-height.html"], {"output_dir": str(root / "화질 정보 없는 영상"), "max_height": 720, "retries": 0})
                     phase[0] = "unknown-height"
                     controller.start()

@@ -12,7 +12,7 @@ from . import __version__
 
 SCHEMA = "video-downloader-diagnostic/1"
 CATEGORIES = {"input", "config", "extraction", "unsupported", "protected", "authentication",
-              "access", "network", "runtime", "filesystem", "download", "verification", "internal", "unknown"}
+              "access", "network", "runtime", "filesystem", "download", "verification", "no_audio", "internal", "unknown"}
 PHASES = {"queued", "starting", "extracting", "downloading", "processing", "verifying", "unknown"}
 ROUTES = {"native", "generic", "discovered", "rendered", "unknown"}
 MAX_REPORT_BYTES = 32 * 1024
@@ -77,6 +77,7 @@ def advice(job):
         "filesystem": ("저장 위치를 확인해 주세요", "저장 폴더의 쓰기 권한·남은 공간·파일 사용 여부를 확인하세요."),
         "runtime": ("프로그램 구성요소를 확인해 주세요", "배포 ZIP 전체를 새 폴더에 다시 풀어 실행하세요. EXE 옆의 _internal 폴더가 필요합니다."),
         "verification": ("받은 파일을 확인하지 못했습니다", "영상·길이·화질 또는 파일 검사 조건을 충족하지 못했습니다. 파일은 보존됩니다. 진단 보고서로 원인을 확인할 수 있습니다."),
+        "no_audio": ("이 영상에는 음성이 없습니다", "음성이 없어 MP3로 받을 수 없습니다. 영상으로 받으려면 링크를 다시 추가하고 화질을 고르세요."),
         "download": ("영상 전송 또는 후처리가 실패했습니다", "네트워크와 저장 공간을 확인하고 재시도하세요. 서버가 지원하는 경우 기존 부분 파일에서 이어받습니다."),
         "input": ("지원하는 영상 링크인지 확인해 주세요", "HTTP(S) 단일 영상 링크를 사용하세요. 실시간 방송과 재생목록 확장은 현재 지원하지 않습니다."),
         "config": ("설정을 확인해 주세요", "저장 폴더와 화질 설정을 확인하세요. 기존 대기열 파일을 직접 삭제하지 마세요."),
@@ -90,7 +91,8 @@ def safe_settings(source):
             "container": choice(source.get("container"), {"mp4", "mkv", "webm"}, "mp4"),
             "retries": number(source.get("retries"), 0, 10) if number(source.get("retries"), 0, 10) is not None else 3,
             "timeout": source.get("timeout") if type(source.get("timeout")) in {int, float} and 1 <= source["timeout"] <= 120 else 20,
-            "verify_decode": source.get("verify_decode") is True}
+            "verify_decode": source.get("verify_decode") is True,
+            "audio_format": choice(source.get("audio_format"), {"mp3"}, None)}
 
 
 def make_report(job, include_site=False):

@@ -47,6 +47,15 @@ class DiagnosticTests(unittest.TestCase):
         error.__cause__ = type("ResponseError", (Exception,), {"status": 429})("hidden detail")
         self.assertEqual(engine_failure(error).http_status, 429)
 
+    def test_mp3_choice_and_silent_video_failure_are_reported(self):
+        self.job.settings["audio_format"] = "mp3"
+        self.job.detail, self.job.diagnostic = "[no_audio] 음성 없음", {"category": "no_audio"}
+        report = make_report(self.job)
+        self.assertEqual((report["settings"]["audio_format"], report["failure"]["category"]), ("mp3", "no_audio"))
+        self.assertEqual(advice(self.job)[0], "이 영상에는 음성이 없습니다")
+        self.job.settings["audio_format"] = "wav"
+        self.assertIsNone(make_report(self.job)["settings"]["audio_format"])
+
     def test_atomic_export_preserves_existing_file_on_failure_and_cleans_temp(self):
         path = self.root / "report.json"
         path.write_text("original", encoding="utf-8")

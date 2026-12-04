@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 from video_downloader.errors import DownloadFailure
 from video_downloader.gui import MainWindow, style
-from video_downloader.intake import IntakeStore
+from video_downloader.intake import IntakeStore, download_options
 from video_downloader.intake_ui import IntakeController
 from video_downloader.queue import QueueController
 
@@ -53,8 +53,7 @@ class IntakeTests(unittest.TestCase):
         self.queue.timer.stop()
         self.task = FakeTask()
         self.intake = IntakeController(self.store, lambda entries: self.queue.add_batch([
-            (e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries]),
-            task=self.task)
+            (e.url, download_options(e)) for e in entries]), task=self.task)
 
     def tearDown(self):
         self.intake.shutdown()
@@ -130,6 +129,49 @@ class IntakeTests(unittest.TestCase):
         restored = IntakeStore(self.store.path)
         self.assertEqual([e.status for e in restored.entries], ["cancelled", "pending"])
         self.assertEqual(len(restored.entries), 2)
+
+    def test_mp3_choice_is_kept_through_analysis_unless_the_video_is_silent(self):
+        self.append("song", "silent", "unknown")
+        self.intake.choose_all(True)
+        self.assertEqual([e.mp3 for e in self.store.entries], [True, True, True])
+        self.intake.analyze_pending()
+        self.task.finish({"status": "found", "title": "Song", "heights": [720], "audio": True})
+        self.pump()
+        self.task.finish({"status": "found", "title": "Silent", "heights": [720], "audio": False})
+        self.pump()
+        self.task.finish({"status": "found", "title": "Plain file", "heights": [], "audio": None})
+        self.pump()
+        self.assertEqual([(e.audio, e.mp3) for e in self.store.entries], [(True, True), (False, False), (None, True)])
+        # Choice and analysis survive a restart.
+        self.assertEqual([(e.audio, e.mp3) for e in IntakeStore(self.store.path).entries],
+                         [(True, True), (False, False), (None, True)])
+        self.assertEqual(self.intake.admit_ids(self.ready_ids()), 3)
+        self.assertEqual([(j.settings.get("audio_format"), j.settings["max_height"]) for j in self.queue.jobs],
+                         [("mp3", None), (None, None), ("mp3", None)])
+
+    def test_choosing_mp3_keeps_the_height_for_switching_back(self):
+        self.append("song")
+        identity = self.store.entries[0].id
+        self.store.update(identity, status="ready", heights=[1080, 720], audio=True)
+        self.intake.choose(identity, 720)
+        self.intake.choose(identity, "mp3")
+        self.assertEqual((self.store.entries[0].mp3, self.store.entries[0].max_height), (True, 720))
+        self.intake.choose(identity, None)
+        self.assertEqual((self.store.entries[0].mp3, self.store.entries[0].max_height), (False, None))
+
+    def test_analysis_files_from_1_1_0_load_and_invalid_audio_fields_are_refused(self):
+        self.append("old")
+        record = json.loads(self.store.path.read_text(encoding="utf-8"))
+        for key in ("audio", "mp3"):
+            del record["entries"][0][key]
+        self.store.path.write_text(json.dumps(record), encoding="utf-8")
+        entry = IntakeStore(self.store.path).entries[0]
+        self.assertEqual((entry.audio, entry.mp3), (None, False))
+        for bad in ({"audio": 1}, {"mp3": "yes"}, {"audio": False, "mp3": True}):
+            record["entries"][0].update({"audio": None, "mp3": False, **bad})
+            self.store.path.write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaises(DownloadFailure, msg=bad):
+                IntakeStore(self.store.path)
 
     def test_transient_failure_is_not_permanent_unavailability(self):
         self.append("network")

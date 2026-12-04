@@ -422,7 +422,8 @@ class GuiTests(unittest.TestCase):
         dialog = self.window.intake_dialog
         self.assertTrue(dialog.isVisible())
         box = dialog.row(clip.id).quality
-        self.assertEqual([box.itemText(i) for i in range(box.count())], ["최고 화질 (1080p)", "720p", "360p"])
+        # MP3 is the last item, below a separator, while analysis has not said the video is silent.
+        self.assertEqual([box.itemText(i) for i in range(box.count())], ["최고 화질 (1080p)", "720p", "360p", "", "MP3 · 음성만"])
         self.assertIsNone(box.currentData())
         box.setCurrentIndex(box.findData(720))
         self.assertEqual(store.entries[0].max_height, 720)
@@ -446,7 +447,7 @@ class GuiTests(unittest.TestCase):
     def test_unknown_height_offers_only_the_original(self):
         store = self.window.intake_store
         store.append(["https://example.test/clip"], self.window.destination.path())
-        store.update(store.entries[0].id, status="ready", title="클립", reason="", heights=[], max_height=None)
+        store.update(store.entries[0].id, status="ready", title="클립", reason="", heights=[], max_height=None, audio=False)
         self.window.show_intake()
         box = self.window.intake_dialog.row(store.entries[0].id).quality
         self.assertEqual([box.itemText(i) for i in range(box.count())], ["원본 (해상도 정보 없음)"])
@@ -455,6 +456,87 @@ class GuiTests(unittest.TestCase):
             self.window.intake_dialog.row(store.entries[0].id).button("admit").click()
         self.assertIsNone(self.window.controller.jobs[0].settings["max_height"])
         self.assertFalse(self.window.intake_dialog.isVisible())
+
+    def test_mp3_is_chosen_in_the_quality_list_and_downloads_audio_only(self):
+        store = self.window.intake_store
+        store.append(["https://example.test/song"], self.window.destination.path())
+        song = store.entries[0]
+        store.update(song.id, status="ready", title="노래", reason="", heights=[1080, 720], audio=True)
+        self.window.show_intake()
+        dialog = self.window.intake_dialog
+        row = dialog.row(song.id)
+        row.quality.setCurrentIndex(row.quality.findData(720))
+        row.quality.setCurrentIndex(row.quality.count() - 1)
+        self.assertEqual(row.quality.currentText(), "MP3 · 음성만")
+        # Switching to MP3 keeps the height, so switching back restores it.
+        self.assertEqual((store.entries[0].mp3, store.entries[0].max_height), (True, 720))
+        self.assertIn("MP3", row.detail.full)
+        with patch.object(self.window.controller, "start"):
+            row.button("admit").click()
+        job = self.window.controller.jobs[0]
+        self.assertEqual((job.settings["audio_format"], job.settings["max_height"]), ("mp3", None))
+        self.assertIn("대기 중 · MP3", self.window.row("job", job.id).detail.full)
+        saved = json.loads((self.window.controller.root / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["jobs"][0]["settings"]["audio_format"], "mp3")
+        job.state, job.media = "completed", {"width": 0, "height": 0, "duration": 61, "size": 1474560, "container": "mp3", "audio": True}
+        self.window.refresh()
+        self.assertEqual(self.window.row("job", job.id).detail.full, "완료 · MP3 · 1.4 MB · 1:01")
+        self.assertIn("MP3 (음성만) · 1:01 · 1.4 MB", describe(job))
+
+    def test_a_video_and_its_mp3_are_separate_downloads_and_video_jobs_stay_readable_by_1_1_0(self):
+        controller = self.window.controller
+        folder = self.window.destination.path()
+        self.assertEqual(controller.add(["https://example.test/song"], {"output_dir": folder}), 1)
+        self.assertEqual(controller.add(["https://example.test/song"], {"output_dir": folder, "audio_format": "mp3"}), 1)
+        self.assertEqual(controller.add(["https://example.test/song"], {"output_dir": folder, "audio_format": "mp3"}), 0)
+        saved = json.loads((controller.root / "queue.json").read_text(encoding="utf-8"))["jobs"]
+        # 1.1.0 rejects unknown settings: video jobs do not carry the new key.
+        self.assertNotIn("audio_format", saved[0]["settings"])
+        self.assertEqual(saved[1]["settings"]["audio_format"], "mp3")
+        # Same link and title: the rows must still say which job is the MP3, in every state.
+        video, audio = controller.jobs
+        for state, detail in (("cancelled", "사용자가 취소했습니다."), ("failed", "연결 실패"), ("downloading", "")):
+            for job in (video, audio):
+                job.state, job.title, job.detail = state, "노래", detail
+            self.window.refresh()
+            with self.subTest(state=state):
+                self.assertNotIn("MP3", self.window.row("job", video.id).detail.full)
+                self.assertIn("MP3", self.window.row("job", audio.id).detail.full)
+        self.assertIn("받을 형식 · MP3 (음성만)", describe(audio))
+        self.assertNotIn("MP3", describe(video))
+
+    def test_silent_video_offers_no_mp3(self):
+        store = self.window.intake_store
+        store.append(["https://example.test/silent"], self.window.destination.path())
+        store.update(store.entries[0].id, status="ready", title="무음", reason="", heights=[720, 360], audio=False)
+        self.window.show_intake()
+        dialog = self.window.intake_dialog
+        row = dialog.row(store.entries[0].id)
+        self.assertEqual([row.quality.itemText(i) for i in range(row.quality.count())], ["최고 화질 (720p)", "360p"])
+        self.assertIn("음성 없는 영상", row.detail.full)
+        self.assertFalse(dialog.mp3_button.isEnabled())
+
+    def test_all_mp3_switches_every_row_and_back(self):
+        store = self.window.intake_store
+        store.append(["https://example.test/" + name for name in ("song", "waiting", "silent")], self.window.destination.path())
+        song, waiting, silent = store.entries
+        store.update(song.id, status="ready", title="노래", reason="", heights=[1080, 720], max_height=720, audio=True)
+        store.update(silent.id, status="ready", title="무음", reason="", heights=[720], audio=False)
+        self.window.show_intake()
+        dialog = self.window.intake_dialog
+        self.assertEqual(dialog.mp3_button.text(), "모두 MP3로")
+        dialog.mp3_button.click()
+        # Links still waiting for analysis switch too; a silent video stays a video.
+        self.assertEqual([e.mp3 for e in store.entries], [True, True, False])
+        self.assertEqual(dialog.row(song.id).quality.currentData(), "mp3")
+        self.assertIn("MP3로 받음", dialog.row(waiting.id).detail.full)
+        self.assertIn("음성이 없는 영상 1개", dialog.message.text())
+        self.assertEqual(dialog.mp3_button.text(), "모두 영상으로")
+        dialog.mp3_button.click()
+        self.assertEqual([e.mp3 for e in store.entries], [False, False, False])
+        self.assertEqual(dialog.row(song.id).quality.currentData(), 720)
+        self.assertEqual(dialog.mp3_button.text(), "모두 MP3로")
+        self.assertFalse(dialog.mp3_button.autoDefault())
 
     def test_enter_in_the_analysis_window_downloads_and_never_stops_analysis(self):
         store = self.window.intake_store

@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from video_downloader.app import output_stem, run_download
 from video_downloader.config import Settings
-from video_downloader.engine import YtDlpEngine, verify_media
+from video_downloader.engine import YtDlpEngine, convert_to_mp3, verify_media, verify_mp3
 from video_downloader.errors import DownloadFailure
 from video_downloader.runtime import tool
 
@@ -210,6 +210,125 @@ class EngineIntegrationTests(unittest.TestCase):
         with self.assertRaises(DownloadFailure) as caught:
             verify_media(result.path, require_audio=True)
         self.assertEqual(caught.exception.category, "verification")
+
+    def test_mp3_keeps_only_the_audio_and_leaves_no_intermediate(self):
+        url = self.base + "/fixture.mp4"
+        settings = self.settings("mp3")
+        args = [sys.executable, "-X", "utf8", str(ROOT / "scripts/download.py"), url, "--output", str(settings.output_dir),
+                "--audio-format", "mp3", "--verify-decode", "--retries", "0"]
+        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("MP3 ·", result.stdout)
+        path = settings.output_dir / (output_stem(url, settings) + ".mp3")
+        self.assertEqual(sorted(p.name for p in settings.output_dir.iterdir()), [path.name])
+        media = verify_mp3(path, decode=True)
+        self.assertAlmostEqual(media.duration, 0.6, delta=0.2)
+        probe = json.loads(subprocess.run([tool("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,codec_name,bit_rate",
+                                           "-of", "json", str(path)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(s["codec_type"], s["codec_name"]) for s in probe["streams"]], [("audio", "mp3")])
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        again = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("기존 파일 확인 완료", again.stdout)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_mp3_from_a_page_and_an_hls_stream(self):
+        for name, url in (("mp3-page", self.base + "/unknown-height.html"), ("mp3-hls", self.base + "/complete.m3u8")):
+            settings = replace(self.settings(name), audio_format="mp3")
+            result = run_download(url, settings, notify=lambda message: None)
+            self.assertEqual((result.path.suffix, result.media.container), (".mp3", "mp3"))
+            self.assertEqual([p.name for p in settings.output_dir.iterdir()], [result.path.name])
+
+    def test_mp3_of_a_video_without_audio_fails_and_removes_the_download(self):
+        settings = replace(self.settings("mp3-silent"), audio_format="mp3")
+        with self.assertRaises(DownloadFailure) as caught:
+            run_download(self.base + "/silent.mp4", settings, notify=lambda message: None)
+        self.assertEqual(caught.exception.category, "no_audio")
+        self.assertEqual(list(settings.output_dir.iterdir()), [])
+
+    def test_mp3_check_refuses_a_video_file(self):
+        with self.assertRaises(DownloadFailure):
+            verify_mp3(self.media)
+        renamed = self.root / "video-named.mp3"
+        shutil.copyfile(self.media, renamed)
+        with self.assertRaises(DownloadFailure) as caught:
+            verify_mp3(renamed)
+        self.assertEqual(caught.exception.category, "verification")
+        # MP3 audio plus a picture stream is not what the conversion writes.
+        pictured = self.root / "pictured.mp3"
+        subprocess.run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono", "-f", "lavfi",
+                        "-i", "color=c=red:s=32x32", "-t", "0.6", "-frames:v", "1", "-map", "0:a", "-map", "1:v",
+                        "-c:a", "libmp3lame", "-c:v", "mjpeg", "-disposition:v", "attached_pic", str(pictured)],
+                       capture_output=True, check=True)
+        with self.assertRaises(DownloadFailure) as caught:
+            verify_mp3(pictured)
+        self.assertIn("음성 외", caught.exception.detail)
+        # MP3 audio in another container under an .mp3 name.
+        flv = self.root / "flv-inside.mp3"
+        subprocess.run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libmp3lame",
+                        "-f", "flv", str(flv)], capture_output=True, check=True)
+        with self.assertRaises(DownloadFailure) as caught:
+            verify_mp3(flv)
+        self.assertIn("MP3 형식", caught.exception.detail)
+
+    def test_mp3_of_damaged_audio_is_refused_instead_of_cut_short(self):
+        # FFmpeg skips frames it cannot read and still exits 0: the MP3 would silently miss that audio.
+        tone = self.root / "tone.aac"
+        subprocess.run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+                        "-c:a", "aac", str(tone)], capture_output=True, check=True)
+        data = tone.read_bytes()
+        third = len(data) // 3
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                folder = self.root / f"mp3-damaged-{strict}"
+                folder.mkdir()
+                source = folder / "x.source.aac"
+                source.write_bytes(data[:third] + bytes(third) + data[2 * third:])
+                with self.assertRaises(DownloadFailure) as caught:
+                    convert_to_mp3(source, folder / "x.mp3", strict=strict)
+                self.assertEqual(caught.exception.category, "verification")
+                # The damaged download goes too, so a retry downloads it again.
+                self.assertEqual(list(folder.iterdir()), [])
+        # A glitch that loses almost nothing is kept, unless the full check (verify_decode) was asked for.
+        for strict in (False, True):
+            with self.subTest(glitch=True, strict=strict):
+                folder = self.root / f"mp3-glitch-{strict}"
+                folder.mkdir()
+                source = folder / "x.source.aac"
+                middle = len(data) // 2
+                source.write_bytes(data[:middle] + bytes(200) + data[middle + 200:])
+                if strict:
+                    with self.assertRaises(DownloadFailure):
+                        convert_to_mp3(source, folder / "x.mp3", strict=True)
+                else:
+                    convert_to_mp3(source, folder / "x.mp3")
+                self.assertEqual([p.name for p in folder.iterdir()], [] if strict else ["x.mp3"])
+        folder = self.root / "mp3-tone"
+        folder.mkdir()
+        shutil.copyfile(tone, folder / "x.source.aac")
+        media = verify_mp3(convert_to_mp3(folder / "x.source.aac", folder / "x.mp3", strict=True), decode=True)
+        self.assertAlmostEqual(media.duration, 5.0, delta=0.2)
+        self.assertEqual([p.name for p in folder.iterdir()], ["x.mp3"])
+
+    def test_mp3_is_finished_from_the_kept_download_after_a_cut_conversion(self):
+        # Cancel ends the job's process tree, FFmpeg included: the download and a partial
+        # .mp3.part stay. Running the job again leaves one whole MP3 and nothing else.
+        url = self.base + "/unknown-height.html"
+        settings = replace(self.settings("mp3-resume"), audio_format="mp3")
+
+        class Killed(Exception):
+            pass
+
+        def killed(source, target, title="", strict=False):
+            Path(str(target) + ".part").write_bytes(b"half an mp3")
+            raise Killed()
+
+        with self.assertRaises(Killed):
+            run_download(url, settings, notify=lambda message: None, convert=killed)
+        stem = output_stem(url, settings)
+        self.assertEqual(sorted(p.name for p in settings.output_dir.iterdir()), [stem + ".mp3.part", stem + ".source.mp4"])
+        result = run_download(url, settings, notify=lambda message: None)
+        self.assertEqual(([p.name for p in settings.output_dir.iterdir()], result.existing), ([stem + ".mp3"], False))
 
     def test_cli_invalid_url_hides_credentials_and_returns_input_error(self):
         result = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/download.py"), "https://user:SECRET@example.test/a?token=TOKEN"], capture_output=True, text=True, encoding="utf-8", timeout=10)

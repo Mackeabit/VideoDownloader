@@ -18,6 +18,8 @@ class Candidate:
     heights: list = field(default_factory=list)
     max_height: int | None = None
     checked: bool = True
+    audio: bool | None = None  # found by analysis: True, False (silent video) or None (unknown)
+    mp3: bool = False  # chosen: download only the audio as MP3
 
 
 class IntakeStore:
@@ -40,6 +42,8 @@ class IntakeStore:
                 if (not all(isinstance(v, str) for v in (entry.id, entry.url, entry.output_dir, entry.title, entry.reason))
                         or not entry.id or entry.id in identities or type(entry.checked) is not bool
                         or entry.status not in {"pending", "analyzing", "ready", "failed", "cancelled"}
+                        or type(entry.audio) not in (type(None), bool)
+                        or type(entry.mp3) is not bool or (entry.mp3 and entry.audio is False)
                         or not isinstance(entry.heights, list)
                         or any(type(h) is not int or not 0 < h <= 16384 for h in entry.heights)
                         or (entry.max_height is not None and
@@ -104,6 +108,13 @@ def chosen_height(entry):
     """
     lower = sorted(set(entry.heights))[:-1]
     return entry.max_height if entry.max_height in lower else None
+
+
+def download_options(entry):
+    """Queue settings for an analyzed entry: exactly what its row shows."""
+    if entry.mp3:
+        return {"output_dir": entry.output_dir, "audio_format": "mp3"}
+    return {"output_dir": entry.output_dir, "max_height": chosen_height(entry)}
 
 
 def analysis_failure(result):

@@ -57,7 +57,13 @@ def failure_text(job):
     return title + (f" (HTTP {status})" if status else "")
 
 
+MP3 = "mp3"  # quality item data for "audio only as MP3"
+MP3_LABEL = "MP3 · 음성만"
+
+
 def quality_text(job):
+    if job.settings.get("audio_format") == MP3:
+        return "MP3"
     if job.media and job.media.get("height"):
         return f"{job.media['height']}p"
     height = job.settings.get("max_height")
@@ -240,8 +246,11 @@ class ItemRow(QWidget):
             widget.style().polish(widget)
 
     def _set_actions(self, specs, quality=None):
-        """specs: [(name, label, tooltip, primary)]. Rebuilt only when the set changes."""
-        signature = (tuple(specs), quality is not None and tuple(quality[0]))
+        """specs: [(name, label, tooltip, primary)]. Rebuilt only when the set changes.
+
+        quality: (found heights, chosen item, whether MP3 is offered); chosen is None, a height or MP3.
+        """
+        signature = (tuple(specs), quality is not None and (tuple(quality[0]), quality[2]))
         if signature == self._signature:
             if quality is not None and self.quality is not None:
                 self._select_quality(quality[1])
@@ -255,15 +264,18 @@ class ItemRow(QWidget):
                 widget.deleteLater()
         self.buttons, self.quality = {}, None
         if quality is not None:
-            heights, chosen = quality
+            heights, chosen, offer_mp3 = quality
             box = self.quality = ChevronCombo(self)
             box.setObjectName("rowQuality")
-            box.setAccessibleName("영상별 다운로드 화질")
-            box.setToolTip("이 영상에서 확인된 화질입니다.")
+            box.setAccessibleName("영상별 다운로드 화질 또는 MP3")
+            box.setToolTip("이 영상에서 확인된 화질입니다." + ("\nMP3를 고르면 음성만 MP3로 받습니다." if offer_mp3 else ""))
             known = sorted(set(heights), reverse=True)
             box.addItem(f"최고 화질 ({known[0]}p)" if known else "원본 (해상도 정보 없음)", None)
             for height in known[1:]:
                 box.addItem(f"{height}p", height)
+            if offer_mp3:
+                box.insertSeparator(box.count())
+                box.addItem(MP3_LABEL, MP3)
             # One width for every row keeps the buttons aligned; a single option is information only.
             box.setFixedWidth(184)
             box.setEnabled(box.count() > 1)
@@ -311,16 +323,23 @@ class ItemRow(QWidget):
             self._show("sync", "accent", title, "영상 정보 확인 중…", tooltip=tooltip)
             self._set_actions([("cancel", "취소", "링크 분석을 멈춥니다. 남은 링크는 목록에 남습니다.", False)])
         elif entry.status == "pending":
-            self._show("clock", "neutral", title, "분석 대기 중", tooltip=tooltip)
+            self._show("clock", "neutral", title, "분석 대기 중" + (" · MP3로 받음" if entry.mp3 else ""), tooltip=tooltip)
             specs = [] if busy else [("retry", "분석", "이 링크의 영상 정보를 확인합니다.", False)]
             self._set_actions(specs + [("remove", "제거", "목록에서 지웁니다.", False)])
         elif entry.status == "ready":
             heights = sorted(set(entry.heights), reverse=True)
-            detail = ("받을 준비됨 · " + " · ".join(f"{h}p" for h in heights[:5]) + (" 등" if len(heights) > 5 else "")
-                      if heights else "받을 준비됨 · 해상도를 미리 알 수 없어 원본으로 받습니다")
-            self._show("video", "accent", title, detail, tooltip=tooltip)
-            self._set_actions([("admit", "받기", "고른 화질로 다운로드 목록에 넣고 바로 받습니다.", False),
-                               ("remove", "제거", "분석 결과를 지웁니다.", False)], quality=(entry.heights, entry.max_height))
+            if entry.mp3:
+                detail = "받을 준비됨 · 음성만 MP3로 받습니다"
+            elif heights:
+                detail = "받을 준비됨 · " + " · ".join(f"{h}p" for h in heights[:5]) + (" 등" if len(heights) > 5 else "")
+            else:
+                detail = "받을 준비됨 · 해상도를 미리 알 수 없어 원본으로 받습니다"
+            if entry.audio is False:
+                detail += " · 음성 없는 영상"
+            self._show("music" if entry.mp3 else "video", "accent", title, detail, tooltip=tooltip)
+            self._set_actions([("admit", "받기", "고른 화질 또는 MP3로 다운로드 목록에 넣고 바로 받습니다.", False),
+                               ("remove", "제거", "분석 결과를 지웁니다.", False)],
+                              quality=(entry.heights, MP3 if entry.mp3 else entry.max_height, entry.audio is not False))
         else:
             failed = entry.status == "failed"
             # "analyzing" without a live task: its result could not be saved, so it can only be retried.
@@ -334,31 +353,33 @@ class ItemRow(QWidget):
         title = job.title or host(job.url)
         detail = plain_detail(job.detail or "")
         tooltip = f"{job.title + chr(10) if job.title else ''}{job.url}\n{JOB_STATES.get(job.state, job.state)} · {job.detail}\n{job.path or job.settings.get('output_dir', '')}"
+        # A video and an MP3 of one link are separate jobs with the same title: say which one this is.
+        mode = "MP3 · " if job.settings.get("audio_format") == MP3 else ""
         if job.state == "completed":
             media = job.media or {}
             parts = ["완료", quality_text(job), size_text(media.get("size")), duration_text(media.get("duration"))]
             if media and not media.get("audio", True):
                 parts.append("음성 없음")
             self._show("check", "success", title, " · ".join(p for p in parts if p), tooltip=tooltip)
-            self._set_actions([("open", "열기", "저장한 영상을 기본 앱으로 엽니다.", False),
+            self._set_actions([("open", "열기", "저장한 파일을 기본 앱으로 엽니다.", False),
                                ("folder", "폴더", "저장한 폴더를 엽니다.", False)])
         elif job.state == "failed":
-            self._show("error", "danger", title, failure_text(job), "danger", tooltip=tooltip)
+            self._show("error", "danger", title, mode + failure_text(job), "danger", tooltip=tooltip)
             self._set_actions([("retry", "다시 시도", "부분 파일이 있으면 이어받습니다.", False),
                                ("support", "문제 해결", "원인 안내와 진단 보고서를 엽니다.", False)])
         elif job.state in {"cancelled", "interrupted"}:
-            self._show("pause", "warning", title, detail or JOB_STATES[job.state], tooltip=tooltip)
+            self._show("pause", "warning", title, mode + (detail or JOB_STATES[job.state]), tooltip=tooltip)
             self._set_actions([("retry", "이어받기", "부분 파일이 있으면 이어서 받습니다.", False),
                                ("remove", "제거", "목록에서 지웁니다. 영상·부분 파일은 남습니다.", False)])
         elif job.state == "queued":
             self._show("clock", "neutral", title, "대기 중 · " + quality_text(job), tooltip=tooltip)
             self._set_actions([("cancel", "취소", "대기열에서 뺍니다.", False)])
         elif job.state == "cancelling":
-            self._show("pause", "warning", title, detail or "취소 중", tooltip=tooltip)
+            self._show("pause", "warning", title, mode + (detail or "취소 중"), tooltip=tooltip)
             self._set_actions([])
         else:
             glyph = "download" if job.state == "downloading" else "sync"
-            parts = []
+            parts = ["MP3"] if mode and "MP3" not in detail else []
             if job.state == "downloading" and job.progress:
                 parts.append(f"{job.progress:.0f}%")
             if job.speed:

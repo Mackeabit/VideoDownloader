@@ -12,7 +12,7 @@ from .background import PROBE_TIMEOUT_MS, SupportTask
 from .config import validate_url
 from .errors import DownloadFailure
 from .intake import analysis_failure, chosen_height
-from .rows import RowList
+from .rows import MP3, RowList
 
 
 STATUS = {"pending": "분석 대기", "analyzing": "분석 중", "ready": "받기 준비됨",
@@ -99,12 +99,15 @@ class IntakeController(QObject):
             try:
                 if result.get("status") == "found":
                     heights = sorted({h for h in result.get("heights", []) if type(h) is int and 0 < h <= 16384})
+                    audio = result.get("audio") if type(result.get("audio")) is bool else None
                     previous = self.entry(identity)
                     # The best quality is preselected; a lower choice made before re-analysis is kept if still offered.
                     choice = previous.max_height if previous.max_height in heights[:-1] else None
                     self.store.update(identity, status="ready", title=str(result.get("title") or "영상")[:160],
                         reason="확인된 화질 중 선택하세요." if heights else "해상도를 미리 확인할 수 없습니다. 원본으로 받고 저장 후 검사합니다.",
-                        heights=heights, max_height=choice)
+                        heights=heights, max_height=choice, audio=audio,
+                        # MP3 chosen before the analysis finished stays, unless the video has no audio.
+                        mp3=previous.mp3 and audio is not False)
                 else:
                     status, reason = analysis_failure(result)
                     self.store.update(identity, status=status, reason=reason)
@@ -121,12 +124,37 @@ class IntakeController(QObject):
             self.task.cancel()
         self.changed.emit()
 
-    def choose(self, identity, height):
+    def choose(self, identity, value):
+        """`value` is a row's quality item: None (best), a height, or "mp3"."""
+        # Switching to MP3 keeps the height choice, so switching back restores it.
+        values = {"mp3": True} if value == MP3 else {"mp3": False, "max_height": value}
         try:
-            self.store.update(identity, max_height=height)
+            self.store.update(identity, **values)
+        except DownloadFailure as error:
+            self.report(error)
+        # The row's text and icon follow the choice (and fall back to the stored one on failure).
+        self.changed.emit()
+
+    def can_mp3(self, entry):
+        return entry.audio is not False
+
+    def all_mp3(self):
+        """True when every entry that can be an MP3 already is one (and there is at least one)."""
+        eligible = [e for e in self.store.entries if self.can_mp3(e)]
+        return bool(eligible) and all(e.mp3 for e in eligible)
+
+    def choose_all(self, mp3):
+        """Set MP3 or video for every row at once, including links still waiting for analysis."""
+        entries = self.store.entries
+        try:
+            self.store.commit([replace(e, mp3=mp3 and self.can_mp3(e)) for e in entries])
         except DownloadFailure as error:
             self.report(error)
             self.changed.emit()
+            return
+        silent = sum(not self.can_mp3(e) for e in entries)
+        self.say(f"음성이 없는 영상 {silent}개는 영상으로 받습니다." if mp3 and silent else "")
+        self.changed.emit()
 
     def remove(self, identities):
         """Remove analysis rows; the row being analyzed is kept until its task ends."""
@@ -147,7 +175,7 @@ class IntakeController(QObject):
     def admit_ids(self, identities):
         """Add analyzed rows to the queue as one batch; failures keep every choice."""
         # Download exactly what each row shows (a cap equal to the best height means the best).
-        entries = [replace(e, max_height=chosen_height(e))
+        entries = [replace(e, max_height=None if e.mp3 else chosen_height(e))
                    for e in self.store.entries if e.status == "ready" and e.id in identities]
         if not entries:
             return 0
@@ -206,7 +234,8 @@ class IntakeDialog(QDialog):
         self.counts.setObjectName("muted")
         head.addWidget(self.counts)
         layout.addLayout(head)
-        hint = QLabel("영상마다 확인된 화질만 보여 줍니다. 받기를 누르면 다운로드 목록으로 옮겨 바로 받습니다.")
+        hint = QLabel("영상마다 확인된 화질만 보여 줍니다. 음성만 받으려면 화질 목록 맨 아래의 MP3를 고르세요. "
+                      "받기를 누르면 다운로드 목록으로 옮겨 바로 받습니다.")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -225,6 +254,10 @@ class IntakeDialog(QDialog):
         self.cancel_button.setObjectName("ghost")
         self.cancel_button.setToolTip("지금 분석과 남은 분석을 멈춥니다. 링크는 목록에 남습니다.")
         self.cancel_button.clicked.connect(controller.cancel)
+        # One click for many songs: every row switches to MP3 (or back), also rows still being analyzed.
+        self.mp3_button = QPushButton("모두 MP3로")
+        self.mp3_button.clicked.connect(lambda: controller.choose_all(not controller.all_mp3()))
+        buttons.addWidget(self.mp3_button)
         buttons.addWidget(self.cancel_button)
         buttons.addStretch()
         self.close_button = QPushButton("닫기")
@@ -239,6 +272,7 @@ class IntakeDialog(QDialog):
         # Enter must mean "download", never "stop analysis": without an explicit default,
         # QDialog makes the first auto-default button (분석 멈춤) the Enter target.
         self.cancel_button.setAutoDefault(False)
+        self.mp3_button.setAutoDefault(False)
         self.close_button.setAutoDefault(False)
         self.admit_button.setDefault(True)
         layout.addLayout(buttons)
@@ -297,3 +331,9 @@ class IntakeDialog(QDialog):
         self.admit_button.setText(f"준비된 {ready}개 받기" if ready > 1 else "받기")
         self.admit_button.setEnabled(ready > 0)
         self.cancel_button.setVisible(busy)
+        undo = self.controller.all_mp3()
+        self.mp3_button.setText("모두 영상으로" if undo else "모두 MP3로")
+        self.mp3_button.setToolTip("모든 링크를 영상으로 되돌립니다. 고른 화질은 그대로입니다." if undo else
+                                   "모든 링크를 음성만 MP3로 받도록 바꿉니다. 분석 중인 링크도 포함합니다.\n"
+                                   "음성이 없는 영상은 영상으로 받습니다.")
+        self.mp3_button.setEnabled(any(self.controller.can_mp3(e) for e in entries))

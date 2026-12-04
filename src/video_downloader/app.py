@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 
 from .config import hostname, load_settings, validate_url
 from .discovery import PageDiscovery
-from .engine import YtDlpEngine, verify_media
+from .engine import YtDlpEngine, convert_to_mp3, verify_media, verify_mp3
 from .errors import DownloadFailure, redact
 from .rendered import RenderUnavailable, RenderedDiscovery
 
@@ -63,6 +63,16 @@ def advertises_audio(info):
     return any(item.get("acodec") not in (None, "none") for item in formats)
 
 
+def lacks_audio(info):
+    """True when every format explicitly has no audio. Unknown codecs (common for plain files) are not proof."""
+    formats = [item for item in (info.get("formats") or [info]) if isinstance(item, dict)]
+    return bool(formats) and all(item.get("acodec") == "none" for item in formats)
+
+
+def no_audio_failure():
+    return DownloadFailure("no_audio", "이 영상에는 음성이 없어 MP3로 받을 수 없습니다.")
+
+
 def over_height_cap(error, settings):
     """yt-dlp found formats, but every known height is above max_height."""
     return settings.max_height is not None and "requested format is not available" in error.detail.lower()
@@ -74,11 +84,11 @@ def height_cap_failure():
 
 # A discovered candidate is only a guess; these failures move on to the next one.
 CANDIDATE_TOLERATED = {"extraction", "unsupported", "access", "network", "authentication", "protected", "input"}
-FAILURE_PRIORITY = ("protected", "authentication", "access", "network")
+FAILURE_PRIORITY = ("protected", "authentication", "access", "network", "no_audio")
 
 
 def run_download(url, settings, *, engine=None, discovery=None, rendered=None, verify=verify_media, notify=print,
-                 event=None, check_cancel=None):
+                 event=None, check_cancel=None, convert=convert_to_mp3, verify_audio=verify_mp3):
     event = event or (lambda **data: None)
     check_cancel = check_cancel or (lambda: None)
     check_cancel()
@@ -92,6 +102,7 @@ def run_download(url, settings, *, engine=None, discovery=None, rendered=None, v
     failures = []
     candidate_errors = []
     capped = []
+    audio = settings.audio_format == "mp3"
 
     def attempt(route, source, headers=None, title=None, cookies=()):
         check_cancel()
@@ -113,18 +124,44 @@ def run_download(url, settings, *, engine=None, discovery=None, rendered=None, v
                 return None
             if title:
                 info["title"] = title
+            if audio and lacks_audio(info):
+                if route not in CANDIDATE_ROUTES:
+                    raise no_audio_failure()
+                # A discovered address is a guess; another candidate may carry the audio.
+                candidate_errors.append(no_audio_failure())
+                failures.append(f"{ROUTES[route]}: 음성이 없는 주소입니다.")
+                return None
             require_audio = advertises_audio(info)
             # Reuse only final media names, never format intermediates or .part files.
             check_cancel()
             event(type="metadata", title=redact(info.get("title", stem)), extractor=info.get("extractor", route))
-            existing = next((settings.output_dir / f"{stem}.{ext}" for ext in (settings.container, "mp4", "mkv", "webm", "mov", "m4v") if (settings.output_dir / f"{stem}.{ext}").is_file()), None)
+            finals = ("mp3",) if audio else (settings.container, "mp4", "mkv", "webm", "mov", "m4v")
+            existing = next((settings.output_dir / f"{stem}.{ext}" for ext in finals if (settings.output_dir / f"{stem}.{ext}").is_file()), None)
             path = existing.resolve() if existing else session.download(info)
             if not path.is_relative_to(settings.output_dir.resolve()):
                 raise DownloadFailure("filesystem", "완료 경로가 선택한 저장 폴더를 벗어났습니다.")
-            notify("완료 파일의 영상·음성을 검사합니다.")
+            if audio and not existing:
+                check_cancel()
+                notify("MP3로 변환합니다.")
+                event(type="phase", phase="processing", detail="MP3로 변환하고 있습니다.")
+                try:
+                    path = convert(path, settings.output_dir / f"{stem}.mp3", redact(info.get("title") or ""),
+                                   strict=settings.verify_decode)
+                except DownloadFailure as error:
+                    if error.category != "no_audio" or route not in CANDIDATE_ROUTES:
+                        raise
+                    # A guessed address whose formats did not say: the file itself had no audio.
+                    candidate_errors.append(error)
+                    failures.append(f"{ROUTES[route]}: 음성이 없는 주소입니다.")
+                    return None
+            checking = "완료 파일의 음성을 검사합니다." if audio else "완료 파일의 영상·음성을 검사합니다."
+            notify(checking)
             check_cancel()
-            event(type="phase", phase="verifying", detail="완료 파일의 영상·음성을 검사합니다.")
-            media = verify(path, decode=settings.verify_decode, require_audio=require_audio)
+            event(type="phase", phase="verifying", detail=checking)
+            if audio:
+                media = verify_audio(path, decode=settings.verify_decode)
+            else:
+                media = verify(path, decode=settings.verify_decode, require_audio=require_audio)
             check_cancel()
             if settings.max_height is not None and media.height > settings.max_height:
                 raise DownloadFailure("verification", "완료 파일이 지정한 max_height 상한을 초과합니다. 파일은 보존합니다.")
@@ -195,19 +232,23 @@ def parser():
     result.add_argument("--retries", type=int, help="각 엔진 요청 재시도 횟수 (0~10)")
     result.add_argument("--timeout", type=float, help="요청 제한 시간 (1~120초)")
     result.add_argument("--verify-decode", action=argparse.BooleanOptionalAction, default=None, help="FFmpeg 전체 영상·음성 검사")
+    result.add_argument("--audio-format", choices=("mp3",), help="음성만 MP3로 저장 (새로 변환하면 192kbps, 원본이 MP3면 그대로)")
     return result
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        settings = load_settings(args.url, args.config, {k: getattr(args, k) for k in ("output_dir", "max_height", "container", "retries", "timeout", "verify_decode")})
+        settings = load_settings(args.url, args.config, {k: getattr(args, k) for k in ("output_dir", "max_height", "container", "retries", "timeout", "verify_decode", "audio_format")})
         print("기존 완료 파일을 유지하며, 중단된 부분 파일은 이어받습니다.")
         result = run_download(args.url, settings)
         media = result.media
         state = "기존 파일 확인 완료" if result.existing else "다운로드 완료"
         print(f"{state} ({ROUTES[result.route]}): {result.path}")
-        print(f"{media.width}×{media.height} · {media.duration:.1f}초 · {media.size / 1_000_000:.1f} MB · " + ("음성 포함" if media.audio else "음성 없는 영상"))
+        if media.container == "mp3":
+            print(f"MP3 · {media.duration:.1f}초 · {media.size / 1_000_000:.1f} MB")
+        else:
+            print(f"{media.width}×{media.height} · {media.duration:.1f}초 · {media.size / 1_000_000:.1f} MB · " + ("음성 포함" if media.audio else "음성 없는 영상"))
         return 0
     except DownloadFailure as error:
         print(f"실패 [{error.category}]: {error.detail}", file=sys.stderr)

@@ -41,6 +41,8 @@ class Settings:
     retries: int = 3
     timeout: float = 20
     verify_decode: bool = False
+    # "mp3": keep only the audio, converted to MP3. None: the video.
+    audio_format: str | None = None
 
 
 def hostname(value):
@@ -100,7 +102,15 @@ def _apply(settings, values, base):
         raise DownloadFailure("config", "timeout은 1~120초여야 합니다.")
     if type(result.verify_decode) is not bool:
         raise DownloadFailure("config", "verify_decode는 true 또는 false여야 합니다.")
+    if not (result.audio_format is None or result.audio_format == "mp3"):
+        raise DownloadFailure("config", "audio_format은 mp3 또는 null이어야 합니다.")
     return result
+
+
+def _resolved(settings):
+    # A height cap means nothing for an audio file. Cleared only once every layer is applied,
+    # so a profile that switches back to video keeps the cap it inherits.
+    return replace(settings, max_height=None) if settings.audio_format else settings
 
 
 def load_settings(url, config_path=None, overrides=None):
@@ -137,4 +147,4 @@ def load_settings(url, config_path=None, overrides=None):
                     matches.append((len(domain.split(".")), len(domain), candidate))
         if matches:
             settings = max(matches, key=lambda item: item[:2])[2]
-    return _apply(settings, {k: v for k, v in (overrides or {}).items() if v is not None}, Path.cwd())
+    return _resolved(_apply(settings, {k: v for k, v in (overrides or {}).items() if v is not None}, Path.cwd()))

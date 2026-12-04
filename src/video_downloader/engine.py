@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import http.cookiejar
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -52,6 +53,107 @@ def verify_media(path, decode=False, require_audio=True):
             if result.returncode or result.stderr.strip():
                 raise DownloadFailure("verification", "전체 영상·음성 검사 실패: " + result.stderr)
         return Media(video["width"], video["height"], duration, path.stat().st_size, info["format"]["format_name"], audio)
+    except FileNotFoundError:
+        raise DownloadFailure("runtime", "ffprobe 또는 FFmpeg 실행 파일을 찾지 못했습니다.") from None
+    except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        raise DownloadFailure("verification", f"미디어 검사 결과를 확인할 수 없습니다: {error}") from None
+
+
+MP3_BITRATE = "192k"
+
+
+def _probe(path, entries):
+    probe = command([tool("ffprobe"), "-v", "error", "-show_entries", entries, "-of", "json", str(Path(path).resolve())],
+                    timeout=45)
+    if probe.returncode or probe.stderr.strip():
+        raise DownloadFailure("verification", "미디어 검사 실패: " + probe.stderr)
+    return json.loads(probe.stdout)
+
+
+def _seconds(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def convert_to_mp3(source, target, title="", strict=False):
+    """Write the first audio stream of the downloaded `source` to `target` as MP3, then delete `source`.
+
+    The MP3 appears under its final name only when complete and checked, so an existing `target` is
+    always whole. `source` is this job's own download (never a user file); it is removed once converted,
+    or when it can never become a whole MP3 (no audio at all, or damaged audio).
+    """
+    source, target = Path(source), Path(target)
+    try:
+        info = _probe(source, "format=duration:stream=codec_type,codec_name,duration")
+        audio = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "audio"]
+        if not audio:
+            source.unlink(missing_ok=True)
+            raise DownloadFailure("no_audio", "이 영상에는 음성이 없어 MP3로 받을 수 없습니다.")
+        expected = _seconds(audio[0].get("duration")) or _seconds(info.get("format", {}).get("duration"))
+        temporary = target.with_name(target.name + ".part")
+        # Already MP3: copy the stream instead of encoding it again.
+        codec = ["-c:a", "copy"] if audio[0].get("codec_name") == "mp3" else ["-c:a", "libmp3lame", "-b:a", MP3_BITRATE]
+        tags = ["-metadata", "title=" + title[:300]] if title else []
+        result = command([tool("ffmpeg"), "-v", "error", "-nostdin", "-y", "-i", str(source.resolve()),
+                          "-map", "0:a:0", "-vn", "-sn", "-dn", *codec, *tags, "-id3v2_version", "3",
+                          "-f", "mp3", str(temporary.resolve())], timeout=max(300, min(7200, (expected or 3600) + 120)))
+        if result.returncode:
+            temporary.unlink(missing_ok=True)
+            raise DownloadFailure("download", "MP3 변환 실패: " + redact(result.stderr))
+        try:
+            media = _check_mp3(temporary)
+        except DownloadFailure:
+            temporary.unlink(missing_ok=True)
+            raise
+        # FFmpeg skips audio it cannot read and still succeeds, which would silently cut it out of the MP3.
+        missing = expected - media.duration if expected else 0
+        if result.stderr.strip() and (strict or missing > max(1.0, expected * 0.02)):
+            temporary.unlink(missing_ok=True)
+            source.unlink(missing_ok=True)  # Damaged: a retry downloads it again instead of reusing it.
+            raise DownloadFailure("verification", "받은 음성에 손상된 부분이 있어 MP3로 저장하지 않았습니다. "
+                                  "다시 시도하면 처음부터 다시 받습니다.\n" + redact(result.stderr))
+        os.replace(temporary, target)
+        if source.resolve() != target.resolve():
+            source.unlink(missing_ok=True)
+        return target.resolve()
+    except FileNotFoundError:
+        raise DownloadFailure("runtime", "ffprobe 또는 FFmpeg 실행 파일을 찾지 못했습니다.") from None
+    except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        raise DownloadFailure("verification", f"MP3 변환 결과를 확인할 수 없습니다: {error}") from None
+    except OSError as error:
+        raise DownloadFailure("filesystem", "MP3 파일 저장 실패: " + redact(error)) from None
+
+
+def verify_mp3(path, decode=False):
+    """Check a finished MP3: the MP3 format with one MP3 audio stream, no picture or video, a real duration."""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0 or path.suffix != ".mp3":
+        raise DownloadFailure("verification", "완료된 MP3 파일이 없거나 비어 있습니다.")
+    return _check_mp3(path, decode)
+
+
+def _check_mp3(path, decode=False):
+    try:
+        info = _probe(path, "format=duration,format_name:stream=codec_type,codec_name")
+        if info.get("format", {}).get("format_name") != "mp3":
+            raise DownloadFailure("verification", "MP3 형식의 파일이 아닙니다.")
+        streams = info.get("streams", [])
+        if [s.get("codec_name") for s in streams if s.get("codec_type") == "audio"] != ["mp3"]:
+            raise DownloadFailure("verification", "완료 파일에 MP3 음성이 없습니다.")
+        if any(s.get("codec_type") != "audio" for s in streams):
+            raise DownloadFailure("verification", "MP3 파일에 음성 외의 스트림이 있습니다.")
+        duration = float(info["format"]["duration"])
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid duration")
+        if decode:
+            result = command([tool("ffmpeg"), "-v", "error", "-i", str(path.resolve()), "-f", "null", "-"],
+                             timeout=max(60, min(1800, duration * 2 + 30)))
+            if result.returncode or result.stderr.strip():
+                raise DownloadFailure("verification", "전체 음성 검사 실패: " + result.stderr)
+        return Media(0, 0, duration, path.stat().st_size, "mp3", True)
     except FileNotFoundError:
         raise DownloadFailure("runtime", "ffprobe 또는 FFmpeg 실행 파일을 찾지 못했습니다.") from None
     except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
@@ -129,6 +231,7 @@ class YtDlpEngine:
         # heights eligible; run_download verifies the actual file against the cap.
         # Known over-cap formats are still excluded before any media transfer.
         cap = f"[height<=?{settings.max_height}]" if settings.max_height else ""
+        audio = settings.audio_format == "mp3"
         last = [0.0]
 
         def progress(data):
@@ -144,7 +247,8 @@ class YtDlpEngine:
 
         def postprocess(data):
             self.check_cancel()
-            self.event(type="phase", phase="processing", detail="영상·음성을 병합하고 있습니다.")
+            self.event(type="phase", phase="processing",
+                       detail="받은 파일을 정리하고 있습니다." if audio else "영상·음성을 병합하고 있습니다.")
 
         options = {
             "cachedir": False, "noplaylist": True, "ignoreerrors": False,
@@ -169,6 +273,12 @@ class YtDlpEngine:
             "js_runtimes": {"node": {"path": tool("node")}},
             "remote_components": set(),
         }
+        if audio:
+            # Best audio alone, else the best file with audio in it. The download keeps a
+            # ".source" name until run_download converts it, so only a finished MP3 is final.
+            options.update({"format": "ba/b", "format_sort": [],
+                            "outtmpl": str(settings.output_dir / (self.stem + ".source.%(ext)s"))})
+            del options["merge_output_format"]
         if headers:
             options["http_headers"] = headers
         with self.YoutubeDL(options) as ydl:

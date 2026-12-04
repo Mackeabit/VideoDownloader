@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFrame, QHBo
 
 from . import __version__, theme
 from .errors import CorruptState, DownloadFailure, quarantine, redact
-from .intake import IntakeStore, UnreadableInbox
+from .intake import IntakeStore, UnreadableInbox, download_options
 from .intake_ui import IntakeController, IntakeDialog
 from .queue import QueueController
 from .rows import JOB_STATES, ROW_HEIGHT, FolderPicker, RowList, UrlEdit, default_folder, duration_text, size_text
@@ -41,9 +41,13 @@ def offer_quarantine(parent, error):
 def describe(job):
     """Full text for one job (details dialog and tests)."""
     info = f"{job.title or '영상'} · {STATES.get(job.state, job.state)}\n{job.detail}"
+    if job.settings.get("audio_format") == "mp3" and not job.media:
+        info += "\n받을 형식 · MP3 (음성만)"
     if job.speed:
         info += f"\n다운로드 속도 · {job.speed / 1048576:.1f} MB/s"
-    if job.media:
+    if job.media and job.media.get("container") == "mp3":
+        info += f"\nMP3 (음성만) · {duration_text(job.media.get('duration'))} · {size_text(job.media.get('size'))}"
+    elif job.media:
         info += (f"\n{job.media.get('width')}×{job.media.get('height')} · {duration_text(job.media.get('duration'))} · "
                  f"{size_text(job.media.get('size'))} · {job.media.get('container')} · "
                  + ("영상·음성 포함" if job.media.get("audio", True) else "음성 없는 영상"))
@@ -401,7 +405,7 @@ class MainWindow(QMainWindow):
             self.add_urls()
 
     def commit_candidates(self, entries):
-        count = self.controller.add_batch([(e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries])
+        count = self.controller.add_batch([(e.url, download_options(e)) for e in entries])
         if count is None:
             return None
         message = f"{count}개 추가됨 · 같은 저장 폴더와 화질의 중복 항목은 건너뜁니다."

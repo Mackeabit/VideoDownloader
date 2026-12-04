@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import time
 
-from .app import MAX_TRIED_CANDIDATES, height_cap_failure, over_height_cap
+from .app import CANDIDATE_ROUTES, MAX_TRIED_CANDIDATES, advertises_audio, height_cap_failure, lacks_audio, over_height_cap
 from .config import load_settings, validate_url
 from .diagnostics import safe_settings
 from .engine import YtDlpEngine
@@ -32,8 +32,13 @@ def probe_url(url, options, directory, *, discovery=None, rendered=None, clock=t
             return {"status": "failed", "category": "unsupported", "route": route}
         heights = sorted({item["height"] for item in formats if isinstance(item, dict)
                           and type(item.get("height")) is int and 0 < item["height"] <= 16384})
+        # True/False when the formats say so; None when unknown (plain files often do not say).
+        audio = True if advertises_audio(info) else False if lacks_audio(info) else None
+        if audio is False and route in CANDIDATE_ROUTES:
+            # A guessed address (maybe a silent preview): the download tries the page's other candidates.
+            audio = None
         return {"status": "found", "route": route, "title": str(title or info.get("title") or "영상")[:160],
-                "heights": heights[-100:], "formats": min(len(formats), 10000),
+                "heights": heights[-100:], "formats": min(len(formats), 10000), "audio": audio,
                 "unknown_height": any(type(item.get("height")) is not int or item["height"] <= 0 for item in formats)}
 
     def failed(error, route):

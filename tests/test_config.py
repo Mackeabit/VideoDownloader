@@ -46,10 +46,23 @@ class ConfigTests(unittest.TestCase):
         cases = [[], {"exec": "ignored"}, {"global": {"exec": "bad"}}, {"global": {"container": []}},
                  {"global": {"retries": True}}, {"global": {"timeout": 0}}, {"global": {"max_height": -1}},
                  {"global": {"verify_decode": "yes"}}, {"global": {"output_dir": ""}},
+                 {"global": {"audio_format": "wav"}}, {"global": {"audio_format": True}},
+                 {"global": {"audio_format": []}}, {"global": {"audio_format": {}}},
                  {"profiles": [{"hosts": [2], "settings": {}}]}, {"profiles": [{"hosts": ["https://example.test"], "settings": {}}]}]
         for data in cases:
             with self.subTest(data=data), self.assertRaises(DownloadFailure):
                 load_settings("https://example.test/a", self.config(data))
+
+    def test_mp3_ignores_a_height_cap(self):
+        path = self.config({"global": {"max_height": 720}})
+        self.assertEqual(load_settings("https://example.test/a", path).max_height, 720)
+        settings = load_settings("https://example.test/a", path, {"audio_format": "mp3"})
+        self.assertEqual((settings.audio_format, settings.max_height), ("mp3", None))
+        # A host profile that switches back to video keeps the cap it inherits.
+        path = self.config({"global": {"max_height": 720, "audio_format": "mp3"},
+                            "profiles": [{"hosts": ["example.test"], "settings": {"audio_format": None}}]})
+        self.assertEqual(load_settings("https://example.test/a", path).max_height, 720)
+        self.assertEqual(load_settings("https://other.test/a", path).max_height, None)
 
     def test_url_validation_and_exact_host_parsing(self):
         for url in ["https://example.test/a?next=evil.test", "http://127.0.0.1:8080/movie.mp4", "http://[::1]:8080/video"]:

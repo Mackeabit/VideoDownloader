@@ -11,6 +11,7 @@ GLYPH = {
     "download": "", "check": "", "error": "", "clock": "",
     "sync": "", "pause": "", "cancel": "", "search": "",
     "warning": "", "video": "", "link": "", "chevron": "",
+    "music": "",
 }
 
 LIGHT = {

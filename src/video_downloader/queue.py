@@ -134,17 +134,21 @@ class QueueController(QObject):
         """Commit all per-URL choices before starting any worker."""
         prepared = []
         keys = set()
+        # A video and an MP3 of one link share a stem but are different files.
         for job in self.jobs:
             settings = load_settings(job.url, overrides=job.settings)
-            keys.add((str(settings.output_dir), output_stem(job.url, settings)))
+            keys.add((str(settings.output_dir), output_stem(job.url, settings), settings.audio_format))
         for url, options in items:
             settings = load_settings(url, overrides=options)
-            key = (str(settings.output_dir), output_stem(url, settings))
+            key = (str(settings.output_dir), output_stem(url, settings), settings.audio_format)
             if key in keys:
                 continue
             keys.add(key)
             normalized = asdict(settings)
             normalized["output_dir"] = str(settings.output_dir)
+            if normalized["audio_format"] is None:
+                # Video jobs stay readable by 1.1.0, which rejects unknown settings.
+                del normalized["audio_format"]
             prepared.append(Job(uuid.uuid4().hex, url, normalized))
         if not prepared:
             return 0

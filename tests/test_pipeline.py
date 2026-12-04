@@ -1,8 +1,10 @@
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -270,6 +272,116 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(caught.exception.category, "verification")
         self.assertTrue(engine.path.is_file())
         self.assertEqual([c[0] for c in engine.calls], ["native"])
+
+    def mp3_case(self, failures=(), *, info=None, discovery=None):
+        """Audio-only download with conversion and MP3 verification faked; returns calls for inspection."""
+        settings = replace(self.settings, audio_format="mp3")
+        engine = FakeEngine(settings, self.url, failures, info=info)
+        calls = {"convert": [], "verify_audio": []}
+
+        def convert(source, target, title, strict=False):
+            calls["convert"].append((Path(source).name, Path(target).name, title))
+            Path(target).write_bytes(b"mp3")
+            return Path(target)
+
+        def verify_audio(path, decode):
+            calls["verify_audio"].append(Path(path).name)
+            return Media(0, 0, 1, 3, "mp3")
+
+        result = run_download(self.url, settings, engine=engine, discovery=discovery or FakeDiscovery(urls=()),
+                              rendered=FakeRendered(urls=()), notify=lambda text: None,
+                              verify=lambda *args, **kwargs: self.fail("video verification in MP3 mode"),
+                              convert=convert, verify_audio=verify_audio)
+        return result, engine, calls, output_stem(self.url, settings)
+
+    def test_mp3_converts_the_download_and_verifies_audio_only(self):
+        result, engine, calls, stem = self.mp3_case(info={"id": "fixture", "title": "Song"})
+        self.assertEqual(engine.downloads, 1)
+        self.assertEqual(calls["convert"], [(engine.path.name, stem + ".mp3", "Song")])
+        self.assertEqual(calls["verify_audio"], [stem + ".mp3"])
+        self.assertEqual((result.path.name, result.existing, result.media.container), (stem + ".mp3", False, "mp3"))
+
+    def test_existing_mp3_is_reused_but_a_video_of_the_same_link_is_not(self):
+        settings = replace(self.settings, audio_format="mp3")
+        stem = output_stem(self.url, settings)
+        (self.settings.output_dir / (stem + ".mp4")).write_bytes(b"the video")
+        result, engine, calls, _ = self.mp3_case()
+        self.assertEqual((engine.downloads, len(calls["convert"])), (1, 1))
+        result, engine, calls, _ = self.mp3_case()
+        self.assertEqual((engine.downloads, calls["convert"], result.existing), (0, [], True))
+        self.assertEqual(calls["verify_audio"], [stem + ".mp3"])
+
+    def test_mp3_of_a_silent_video_fails_before_downloading(self):
+        silent = {"id": "fixture", "formats": [{"format_id": "v", "vcodec": "h264", "acodec": "none"}]}
+        with self.assertRaises(DownloadFailure) as caught:
+            self.mp3_case(info=silent)
+        self.assertEqual(caught.exception.category, "no_audio")
+
+    def test_mp3_moves_past_a_discovered_address_without_audio(self):
+        silent = {"id": "fixture", "formats": [{"format_id": "v", "vcodec": "h264", "acodec": "none"}]}
+
+        class Engine(FakeEngine):
+            def open(self, route, headers=None, cookies=()):
+                self.info = silent if len(self.calls) == 2 else {"id": "fixture"}
+                return super().open(route, headers, cookies)
+
+        settings = replace(self.settings, audio_format="mp3")
+        engine = Engine(settings, self.url, ["native", "generic"])
+        result = run_download(self.url, settings, engine=engine, discovery=FakeDiscovery(urls=(FIRST, SECOND)),
+                              rendered=FakeRendered(urls=()), notify=lambda text: None,
+                              convert=lambda source, target, title, strict=False: (Path(target).write_bytes(b"mp3"), Path(target))[1],
+                              verify_audio=lambda path, decode: Media(0, 0, 1, 3, "mp3"))
+        self.assertEqual([c[1] for c in engine.calls[2:]], [FIRST, SECOND])
+        self.assertEqual((result.route, engine.downloads), ("discovered", 1))
+
+    def test_mp3_moves_past_a_discovered_file_that_turns_out_silent(self):
+        # The formats did not say (plain files rarely do); the conversion finds no audio in the first guess.
+        settings = replace(self.settings, audio_format="mp3")
+        sources = []
+
+        def convert(source, target, title, strict=False):
+            sources.append(Path(source).name)
+            if len(sources) == 1:
+                raise DownloadFailure("no_audio", "silent preview")
+            Path(target).write_bytes(b"mp3")
+            return Path(target)
+
+        def run(engine, urls):
+            return run_download(self.url, settings, engine=engine, discovery=FakeDiscovery(urls=urls),
+                                rendered=FakeRendered(urls=()), notify=lambda text: None, convert=convert,
+                                verify_audio=lambda path, decode: Media(0, 0, 1, 3, "mp3"))
+
+        engine = FakeEngine(settings, self.url, ["native", "generic"])
+        result = run(engine, (FIRST, SECOND))
+        self.assertEqual([c[1] for c in engine.calls[2:]], [FIRST, SECOND])
+        self.assertEqual((result.route, engine.downloads, len(sources)), ("discovered", 2, 2))
+        # The page's own address is not a guess: its silent file ends the job.
+        result.path.unlink()
+        sources.clear()
+        engine = FakeEngine(settings, self.url)
+        with self.assertRaises(DownloadFailure) as caught:
+            run(engine, (FIRST,))
+        self.assertEqual((caught.exception.category, len(engine.calls)), ("no_audio", 1))
+
+    def test_analysis_keeps_mp3_open_when_only_a_guessed_address_is_silent(self):
+        from video_downloader import support_worker
+        silent = {"id": "fixture", "formats": [{"format_id": "v", "vcodec": "h264", "acodec": "none", "height": 360}]}
+
+        def probe(failures):
+            engine = FakeEngine(self.settings, self.url, failures, info=silent)
+            with patch.object(support_worker, "YtDlpEngine", lambda *args: engine):
+                return support_worker.probe_url(self.url, {}, self.settings.output_dir,
+                                                discovery=FakeDiscovery(urls=(FIRST,)), rendered=FakeRendered(urls=()))
+
+        # The page's own formats are authoritative; a discovered address may be a silent preview.
+        self.assertEqual([(p["route"], p["audio"]) for p in (probe(()), probe(["native", "generic"]))],
+                         [("native", False), ("discovered", None)])
+
+    def test_only_silent_discovered_addresses_report_no_audio(self):
+        silent = {"id": "fixture", "formats": [{"format_id": "v", "vcodec": "h264", "acodec": "none"}]}
+        with self.assertRaises(DownloadFailure) as caught:
+            self.mp3_case(["native", "generic"], info=silent, discovery=FakeDiscovery(urls=(FIRST,)))
+        self.assertEqual(caught.exception.category, "no_audio")
 
 
 if __name__ == "__main__":
