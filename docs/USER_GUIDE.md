@@ -1,8 +1,8 @@
-# 영상 다운로드 1.0.0 사용 안내
+# 영상 다운로드 1.1.0 사용 안내
 
 ## 실행과 다운로드
 
-1. [v1.0.0 실행 ZIP](https://github.com/Mackeabit/VideoDownloader/releases/download/v1.0.0/VideoDownloader-1.0.0-win-x64.zip)을 받아 전체 압축을 풉니다.
+1. [v1.1.0 실행 ZIP](https://github.com/Mackeabit/VideoDownloader/releases/download/v1.1.0/VideoDownloader-1.1.0-win-x64.zip)을 받아 전체 압축을 풉니다.
 2. `VideoDownloader.exe`를 실행합니다. 옆의 `_internal` 폴더도 필요합니다.
 3. 위쪽 입력칸에 영상 페이지 링크를 붙여넣고 **Enter**(또는 **추가**)를 누릅니다. 여러 개는 Shift+Enter로 줄을 바꿔 한 줄에 하나씩 넣습니다. 링크를 창에 끌어다 놓아도 됩니다.
 4. **링크 분석 · 화질 선택** 창이 열리고 링크마다 영상 정보를 확인합니다. 영상마다 실제로 있는 화질만 보여 주며, 처음에는 **최고 화질**이 골라져 있습니다.

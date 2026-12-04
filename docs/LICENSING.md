@@ -10,10 +10,10 @@ VideoDownloader의 자체 코드(Python 소스, C++ 페이지 분석 도우미, 
 
 ## 소스 자료 내려받기
 
-[v1.0.0 릴리스](https://github.com/Mackeabit/VideoDownloader/releases/tag/v1.0.0)에서 실행 ZIP과 함께 다음 자료를 제공합니다.
+[v1.1.0 릴리스](https://github.com/Mackeabit/VideoDownloader/releases/tag/v1.1.0)에서 실행 ZIP과 함께 다음 자료를 제공합니다.
 
-- `VideoDownloader-1.0.0-source.zip`: 이 버전의 앱 소스. 같은 내용은 저장소의 `v1.0.0` 태그에도 있습니다.
-- `VideoDownloader-1.0.0-third-party-sources-01.zip`, `VideoDownloader-1.0.0-third-party-sources-02.zip`: 외부 구성요소의 대응 소스
+- `VideoDownloader-1.1.0-source.zip`: 이 버전의 앱 소스. 같은 내용은 저장소의 `v1.1.0` 태그에도 있습니다.
+- `VideoDownloader-1.1.0-third-party-sources-01.zip`, `VideoDownloader-1.1.0-third-party-sources-02.zip`: 외부 구성요소의 대응 소스
 - `source-manifest.json`, `source-file-inventory.json`, `application-source-inventory.json`
 - 파일 검증용 `SHA256SUMS.txt`
 
