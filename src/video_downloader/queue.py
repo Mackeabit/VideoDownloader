@@ -323,6 +323,9 @@ class QueueController(QObject):
             self.result = event
         elif kind == "metadata":
             job.title = event.get("title", "")
+        elif kind == "mode":
+            # Requests were repeated as a browser after a refusal; kept for the diagnostic report.
+            job.diagnostic["browser_retry"] = event.get("browser") is True
         elif kind == "phase" and self.cancel_time is None:
             job.state = event["phase"]
             job.detail = event.get("detail", "")

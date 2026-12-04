@@ -53,7 +53,8 @@ def failure_context(job):
             "phase": choice(source.get("phase"), PHASES),
             "route": choice(job.route, ROUTES),
             "http_status": number(source.get("http_status"), 100, 599),
-            "process_exit": number(source.get("process_exit"), -2147483648, 4294967295)}
+            "process_exit": number(source.get("process_exit"), -2147483648, 4294967295),
+            "browser_retry": source.get("browser_retry") is True}
 
 
 GENERIC_ADVICE = ("추가 확인이 필요합니다", "현재 정보만으로 원인을 확정할 수 없습니다. 링크 재분석 또는 진단 보고서를 이용해 확인할 수 있습니다.")
@@ -153,5 +154,6 @@ def read_report(path):
                 "category": choice(failure.get("category"), CATEGORIES),
                 "phase": choice(failure.get("phase"), PHASES),
                 "route": choice(failure.get("route"), ROUTES),
-                "http_status": number(failure.get("http_status"), 100, 599)},
+                "http_status": number(failure.get("http_status"), 100, 599),
+                "browser_retry": failure.get("browser_retry") is True},
             "settings": safe_settings(data["settings"])}

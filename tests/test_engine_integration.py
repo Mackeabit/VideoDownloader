@@ -1,7 +1,10 @@
 """Real yt-dlp/FFmpeg checks against a loopback server and synthetic media."""
 
+from contextlib import nullcontext
 from functools import partial
 from dataclasses import replace
+import hashlib
+import hmac
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import io
@@ -12,8 +15,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -51,8 +56,11 @@ class EngineIntegrationTests(unittest.TestCase):
         (cls.root / "rendered-player.html").write_text(
             "<html><body><video width=600 height=340></video><script>document.cookie='vd=1; path=/';"
             "fetch(['/cookie/','complete','.m3u8'].join('')).catch(()=>{});</script></body></html>", encoding="utf-8")
+        (cls.root / "guarded-page.html").write_text('<html><title>Guarded</title><video><source src="/guarded/fixture.mp4" type="video/mp4"></video></html>', encoding="utf-8")
         cls.referers = []
         cls.cookie_requests = []
+        cls.guarded_requests = []
+        cls.signed_requests = []
 
         class Handler(SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -75,6 +83,34 @@ class EngineIntegrationTests(unittest.TestCase):
                         self.send_error(403)
                         return
                     self.path = self.path[7:]
+                elif self.path.startswith("/guarded/"):
+                    # Stand-in for bot protection: loopback HTTP cannot compare TLS fingerprints,
+                    # so it refuses requests without the client hints a browser (or impersonation) sends.
+                    browser = bool(self.headers.get("Sec-Ch-Ua"))
+                    cls.guarded_requests.append((self.path, browser))
+                    if not browser:
+                        self.send_error(403)
+                        return
+                    self.path = self.path[8:]
+                elif self.path.startswith("/signed-cdn/"):
+                    # A CDN serving signed addresses (?e=expiry&t=token) only to the site's own
+                    # player: a request must name a page of the site and come from a media
+                    # element. Direct downloads (no Sec-Fetch-Dest: video) are refused.
+                    address = urlsplit(self.path)
+                    query = parse_qs(address.query)
+                    expiry, token = query.get("e", [""])[0], query.get("t", [""])[0]
+                    signed = (expiry.isdigit() and int(expiry) > time.time()
+                              and hmac.compare_digest(token, cls.sign(address.path, expiry)))
+                    referer, dest = self.headers.get("Referer", ""), self.headers.get("Sec-Fetch-Dest")
+                    allowed = signed and referer.startswith(cls.base + "/signed/") and dest == "video"
+                    if "/locked/" in address.path:
+                        # This one also needs a cookie that only the page's script sets.
+                        allowed = allowed and "vdp=1" in self.headers.get("Cookie", "")
+                    cls.signed_requests.append((referer, dest, allowed))
+                    if not allowed:
+                        self.send_error(403)
+                        return
+                    self.path = "/" + address.path.rsplit("/", 1)[-1].replace("original", "fixture")
                 super().do_GET()
 
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(cls.root)))
@@ -87,6 +123,26 @@ class EngineIntegrationTests(unittest.TestCase):
         # The address is JSON-escaped inside a script, as player configs usually are.
         escaped = json.dumps({"sources": [{"file": cls.base + "/ref/complete.m3u8"}]}).replace("/", "\\/")
         (cls.root / "discovery-player.html").write_text(f"<html><script>window.playerConfig = {escaped};</script></html>", encoding="utf-8")
+        # A wiki-style page: a plyr-wrapped <video> that discourages saving, whose <source>
+        # is a signed address on the CDN (synthetic structure; no real site is involved).
+        expiry = str(int(time.time()) + 3600)
+        (cls.root / "signed").mkdir()
+        for name, media_path, script in (
+                ("page.html", "/signed-cdn/videos/SITE_C/2026/10/0000-fixture/original.mp4", ""),
+                ("locked-page.html", "/signed-cdn/videos/SITE_C/2026/10/locked/original.mp4",
+                 "<script>document.cookie='vdp=1; path=/'</script>")):
+            cdn = cls.base + media_path.rsplit("/", 1)[0]
+            (cls.root / "signed" / name).write_text(
+                f'<html><head><title>Signed fixture</title>{script}</head><body><div class="plyr__video-wrapper">'
+                f'<video controlslist="nodownload noremoteplayback" preload="metadata" poster="{cdn}/original-thumbnail.webp" '
+                f'oncontextmenu="return false;" data-poster="{cdn}/original-thumbnail.webp">'
+                f'<source src="{cls.base}{media_path}?e={expiry}&amp;t={cls.sign(media_path, expiry)}" type="video/mp4"></video>'
+                f'<div class="plyr__poster" style="background-image: url(&quot;{cdn}/original-thumbnail.webp&quot;);"></div>'
+                '</div></body></html>', encoding="utf-8")
+
+    @staticmethod
+    def sign(path, expiry):
+        return hmac.new(b"fixture-secret", f"{path}:{expiry}".encode(), hashlib.sha256).hexdigest()[:20]
 
     @classmethod
     def tearDownClass(cls):
@@ -197,6 +253,90 @@ class EngineIntegrationTests(unittest.TestCase):
         self.assertEqual(list((self.root / "appdata/VideoDownloaderApp/render").glob("probe-*")), [])
         probe = probe_url(page_url, {"max_height": None}, self.root / "rendered-probe")
         self.assertEqual((probe["status"], probe["route"]), ("found", "rendered"))
+
+    def test_page_refusing_plain_clients_is_fetched_as_a_browser(self):
+        from video_downloader.app import BLOCKED_NOTE
+        from video_downloader.support_worker import probe_url
+        page_url = self.base + "/guarded/guarded-page.html"
+        probe = probe_url(page_url, {"max_height": None}, self.root / "guarded-probe")
+        self.assertEqual((probe["status"], probe["route"]), ("found", "native"))
+        messages = []
+        result = run_download(page_url, self.settings("guarded"), notify=messages.append)
+        self.assertEqual(result.route, "native")
+        self.assertEqual((result.media.width, result.media.height), (160, 90))
+        self.assertTrue(result.media.audio)
+        self.assertIn(BLOCKED_NOTE, messages)
+        self.assertEqual([m for m in messages if m.endswith("시도 중...")], ["기본 추출 시도 중...", "기본 추출 시도 중..."])
+        # The first, plain request was refused; the page and the media were then fetched as a browser.
+        self.assertIn(("/guarded/guarded-page.html", False), self.guarded_requests)
+        self.assertIn(("/guarded/fixture.mp4", True), self.guarded_requests)
+        self.assertNotIn(("/guarded/fixture.mp4", False), self.guarded_requests)
+
+    def test_page_refusing_plain_clients_without_impersonation_reports_403(self):
+        messages = []
+        with patch.object(YtDlpEngine, "can_impersonate", False), \
+                patch("video_downloader.rendered.RenderedDiscovery.discover", return_value=[]):
+            with self.assertRaises(DownloadFailure) as caught:
+                run_download(self.base + "/guarded/guarded-page.html", self.settings("guarded-plain"), notify=messages.append)
+        self.assertEqual((caught.exception.category, caught.exception.http_status), ("access", 403))
+        # Every route was tried instead of stopping at the first refusal.
+        self.assertEqual([m for m in messages if m.endswith("시도 중...")], ["기본 추출 시도 중...", "일반 추출 시도 중..."])
+        self.assertTrue(any("브라우저로 페이지를 열어" in m for m in messages))
+
+    def signed_case(self, suffix, **patches):
+        from video_downloader.app import BLOCKED_NOTE
+        page_url = self.base + "/signed/page.html"
+        messages, events = [], []
+        start = len(self.signed_requests)
+        with patch.multiple(YtDlpEngine, **patches) if patches else nullcontext():
+            result = run_download(page_url, self.settings(suffix), notify=messages.append,
+                                  event=lambda **data: events.append(data))
+        self.assertEqual(result.route, "native")
+        self.assertEqual((result.media.width, result.media.height), (160, 90))
+        self.assertTrue(result.media.audio)
+        self.assertIn(BLOCKED_NOTE, messages)
+        self.assertEqual([m for m in messages if m.endswith("시도 중...")], ["기본 추출 시도 중...", "기본 추출 시도 중..."])
+        self.assertIn({"type": "mode", "browser": True}, events)
+        self.assertIn("downloading", [item.get("phase") for item in events if item["type"] == "phase"])
+        requests = self.signed_requests[start:]
+        # yt-dlp named the page but asked like a direct download and was refused; the repeat
+        # asked as the page's <video> element and was served.
+        self.assertEqual(requests[0], (page_url, None, False))
+        self.assertIn((page_url, "video", True), requests)
+        self.assertFalse(list(self.settings(suffix).output_dir.glob("*.part")))
+        return result
+
+    def test_signed_cdn_source_refusing_requests_without_the_page_is_downloaded(self):
+        self.signed_case("signed")
+
+    def test_signed_cdn_source_is_downloaded_without_impersonation(self):
+        # The Referer alone satisfies a hotlink check, so curl_cffi is not required for this case.
+        self.signed_case("signed-plain", can_impersonate=False)
+
+    def test_signed_source_refused_to_every_request_but_the_page_player_comes_from_the_hidden_browser(self):
+        if not (ROOT / "build/render-probe/render_probe.exe").is_file():
+            self.skipTest("render_probe.exe is not built; run scripts/build_render_probe.py")
+        from video_downloader.app import MEDIA_BLOCKED_NOTE
+        page_url = self.base + "/signed/locked-page.html"
+        messages, events = [], []
+        start = len(self.signed_requests)
+        try:
+            result = run_download(page_url, self.settings("signed-locked"), notify=messages.append,
+                                  event=lambda **data: events.append(data))
+        except DownloadFailure as error:
+            if "WebView2 Runtime" in error.detail:
+                self.skipTest("Microsoft Edge WebView2 Runtime is not installed")
+            raise
+        self.assertEqual(result.route, "rendered")
+        self.assertEqual((result.media.width, result.media.height), (160, 90))
+        self.assertIn(MEDIA_BLOCKED_NOTE, messages)
+        self.assertEqual([m for m in messages if m.endswith("시도 중...")][:2], ["기본 추출 시도 중...", "기본 추출 시도 중..."])
+        requests = self.signed_requests[start:]
+        # Refused without the script's cookie, even as the player; served to the browser and
+        # then to yt-dlp repeating the browser's request (its cookie, Referer and player headers).
+        self.assertIn((page_url, "video", False), requests)
+        self.assertGreaterEqual(sum(allowed for _, _, allowed in requests), 2)
+        self.assertFalse(list(self.settings("signed-locked").output_dir.glob("*.part")))
 
     def test_page_without_media_reports_unsupported(self):
         with self.assertRaises(DownloadFailure) as caught:

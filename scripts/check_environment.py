@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED = {"PySide6": "6.12.0", "PyInstaller": "6.22.3", "yt-dlp": "2026.8.19", "yt-dlp-ejs": "0.8.0"}
+EXPECTED = {"PySide6": "6.12.0", "PyInstaller": "6.22.3", "yt-dlp": "2026.11.23", "yt-dlp-ejs": "0.8.0", "curl-cffi": "0.17.0"}
 
 
 def main():
@@ -49,6 +49,11 @@ def main():
         import yt_dlp_ejs
         result["engine_import"] = yt_dlp.version.__version__
         result["ejs_import"] = Path(yt_dlp_ejs.__file__).name
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            result["impersonation"] = ydl._impersonate_target_available(ImpersonateTarget())
+        if not result["impersonation"]:
+            result["failures"].append("Engine impersonation: no curl_cffi target is available")
     except Exception as error:
         result["failures"].append(f"Engine import: {type(error).__name__}: {error}")
     if args.gui:

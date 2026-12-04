@@ -8,31 +8,47 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from video_downloader.app import output_stem, run_download
+from video_downloader.app import BLOCKED_NOTE, MEDIA_BLOCKED_NOTE, output_stem, run_download
 from video_downloader.config import Settings
-from video_downloader.engine import Media
+from video_downloader.engine import Media, dress_as_player, player_headers
 from video_downloader.errors import DownloadFailure
 from video_downloader.discovery import DiscoveredSource
 from video_downloader.rendered import RenderUnavailable
 
 
 class FakeEngine:
-    def __init__(self, settings, url, failures=(), download_error=None, info=None):
+    def __init__(self, settings, url, failures=(), download_error=None, info=None, *,
+                 refused=(), refused_plain=(), can_impersonate=False,
+                 media_refused=(), media_refused_plain=(), received=0):
         self.path = settings.output_dir / (output_stem(url, settings) + ".mp4")
         self.failures = failures
         self.download_error = download_error
         self.info = info or {"id": "fixture"}
-        self.calls, self.downloads, self.cookies = [], 0, []
+        self.calls, self.downloads, self.cookies, self.modes = [], 0, [], []
+        # Keys (route or source) answered with 403: always, or only to a non-browser client.
+        self.refused, self.refused_plain = set(refused), set(refused_plain)
+        self.can_impersonate = can_impersonate
+        # Keys whose media request is refused with 403: always, or unless it is made in browser
+        # mode (as the page's player). `received` bytes arrive before the refusal.
+        self.media_refused, self.media_refused_plain = set(media_refused), set(media_refused_plain)
+        self.received = received
+        self.events = []
 
     @contextmanager
-    def open(self, route, headers=None, cookies=()):
+    def open(self, route, headers=None, cookies=(), impersonate=False):
         parent = self
         self.cookies.append(cookies)
 
         class Session:
+            received = 0
+
             def extract(self, source):
+                self.source = source
                 parent.calls.append((route, source, headers))
+                parent.modes.append(impersonate)
                 for key in (source, route):
+                    if key in parent.refused or (key in parent.refused_plain and not impersonate):
+                        raise DownloadFailure("access", "ERROR: HTTP Error 403: Forbidden", 403)
                     if key in parent.failures:
                         error = parent.failures[key] if isinstance(parent.failures, dict) else DownloadFailure("extraction", "No formats")
                         raise error
@@ -40,6 +56,10 @@ class FakeEngine:
 
             def download(self, info):
                 parent.downloads += 1
+                for key in (self.source, route):
+                    if key in parent.media_refused or (key in parent.media_refused_plain and not impersonate):
+                        self.received = parent.received
+                        raise DownloadFailure("access", "ERROR: unable to download video data: HTTP Error 403: Forbidden", 403)
                 if parent.download_error:
                     raise parent.download_error
                 parent.path.write_bytes(b"verified fixture")
@@ -71,7 +91,7 @@ class FakeRendered:
     def __init__(self, urls=(RENDERED,), error=None):
         self.urls, self.error, self.calls = urls, error, []
 
-    def discover(self, url, settings, check_cancel=None):
+    def discover(self, url, settings, check_cancel=None, timeout=None):
         self.calls.append(url)
         if self.error:
             raise self.error
@@ -226,6 +246,145 @@ class PipelineTests(unittest.TestCase):
                 run_download(self.url, self.settings, engine=engine, notify=lambda text: None)
             self.assertEqual(len(engine.calls), 1)
 
+    def refused_case(self, discovery=None, rendered=None, **engine_options):
+        engine = FakeEngine(self.settings, self.url, **engine_options)
+        messages = []
+        try:
+            result = run_download(self.url, self.settings, engine=engine, discovery=discovery or FakeDiscovery(urls=()),
+                                  rendered=rendered or FakeRendered(urls=()),
+                                  verify=lambda path, decode, require_audio: self.media, notify=messages.append,
+                                  event=lambda **data: engine.events.append(data))
+        except DownloadFailure as error:
+            result = error
+        return result, engine, messages
+
+    def test_refused_media_is_requested_again_as_the_player(self):
+        # A signed <video><source> address on a CDN that hides it: the page is read, the file is refused.
+        result, engine, messages = self.refused_case(media_refused_plain={"native"})
+        self.assertEqual(result.route, "native")
+        self.assertEqual([c[:2] for c in engine.calls], [("native", self.url), ("native", self.url)])
+        # Browser mode is requested even without curl_cffi: the player's headers alone may suffice,
+        # and the engine impersonates only when it can.
+        self.assertEqual((engine.downloads, engine.modes), (2, [False, True]))
+        self.assertIn(BLOCKED_NOTE, messages)
+        phases = [(item.get("phase"), item.get("route")) for item in engine.events if item["type"] == "phase"]
+        self.assertIn(("downloading", "native"), phases)
+        self.assertIn({"type": "mode", "browser": True}, engine.events)
+
+    def test_media_refused_even_as_a_browser_moves_on_when_nothing_arrived(self):
+        result, engine, messages = self.refused_case(FakeDiscovery(), media_refused={"native", "generic"}, can_impersonate=True)
+        self.assertEqual(result.route, "discovered")
+        self.assertEqual([c[0] for c in engine.calls], ["native", "native", "generic", "discovered"])
+        self.assertEqual(engine.modes, [False, True, True, True])
+        # The candidate address is inspected as the player requests it; its known Referer is kept.
+        headers = engine.calls[-1][2]
+        self.assertEqual((headers["Referer"], headers["Sec-Fetch-Mode"], headers["Origin"]),
+                         ("https://example.test/player", "cors", "https://example.test"))
+        self.assertIn(MEDIA_BLOCKED_NOTE, messages)
+
+    def test_hidden_browser_repeats_an_address_whose_media_was_refused(self):
+        result, engine, _ = self.refused_case(FakeDiscovery(), FakeRendered(urls=(FIRST,)),
+                                              media_refused={"native", "generic", "discovered"})
+        self.assertEqual((result.route, engine.calls[-1][1]), ("rendered", FIRST))
+        # The hidden browser's own Referer and User-Agent win over the player headers added to them.
+        self.assertEqual({k: engine.calls[-1][2][k] for k in BROWSER_HEADERS}, BROWSER_HEADERS)
+        self.assertEqual(engine.calls[-1][2]["Sec-Fetch-Dest"], "empty")
+
+    def test_refused_media_reports_the_refusal_when_nothing_else_works(self):
+        result, engine, _ = self.refused_case(media_refused={"native", "generic"})
+        self.assertIsInstance(result, DownloadFailure)
+        self.assertEqual((result.category, result.http_status), ("access", 403))
+        self.assertEqual(engine.downloads, 3)
+
+    def test_media_refused_after_bytes_arrived_stops_at_once(self):
+        discovery = FakeDiscovery()
+        result, engine, _ = self.refused_case(discovery, media_refused={"native"}, received=4096, can_impersonate=True)
+        self.assertIsInstance(result, DownloadFailure)
+        self.assertEqual((result.http_status, len(engine.calls), discovery.calls), (403, 1, []))
+
+    def test_media_refused_with_a_partial_file_never_switches_routes(self):
+        partial = Path(str(FakeEngine(self.settings, self.url).path) + ".part")
+        partial.write_bytes(b"resumable bytes")
+        discovery = FakeDiscovery()
+        result, engine, _ = self.refused_case(discovery, media_refused={"native"}, can_impersonate=True)
+        self.assertIsInstance(result, DownloadFailure)
+        self.assertEqual(([c[0] for c in engine.calls], discovery.calls), (["native", "native"], []))
+        self.assertEqual(partial.read_bytes(), b"resumable bytes")
+
+    def test_refused_extraction_is_repeated_as_a_browser(self):
+        result, engine, messages = self.refused_case(refused_plain={"native"}, can_impersonate=True)
+        self.assertEqual(result.route, "native")
+        self.assertEqual([c[0] for c in engine.calls], ["native", "native"])
+        self.assertEqual(engine.modes, [False, True])
+        self.assertEqual(engine.downloads, 1)
+        self.assertIn(BLOCKED_NOTE, messages)
+
+    def test_refusal_without_impersonation_falls_through_to_page_analysis(self):
+        result, engine, _ = self.refused_case(FakeDiscovery(), refused={"native", "generic"})
+        self.assertEqual(result.route, "discovered")
+        self.assertEqual([c[0] for c in engine.calls], ["native", "generic", "discovered"])
+        self.assertEqual(engine.modes, [False, False, False])
+
+    def test_browser_mode_is_kept_for_later_routes_and_tried_only_once(self):
+        result, engine, messages = self.refused_case(FakeDiscovery(), FakeRendered(), can_impersonate=True,
+                                                     refused={"native", "generic", FIRST, RENDERED})
+        self.assertIsInstance(result, DownloadFailure)
+        self.assertEqual((result.category, result.http_status), ("access", 403))
+        self.assertEqual([c[0] for c in engine.calls], ["native", "native", "generic", "discovered", "rendered"])
+        self.assertEqual(engine.modes, [False, True, True, True, True])
+        self.assertEqual((engine.downloads, messages.count(BLOCKED_NOTE)), (0, 1))
+
+    def test_other_refusals_still_stop_at_once(self):
+        for status in (404, 429):
+            failure = DownloadFailure("access", f"HTTP Error {status}", status)
+            result, engine, _ = self.refused_case(FakeDiscovery(), failures={"native": failure}, can_impersonate=True)
+            with self.subTest(status=status):
+                self.assertIs(result, failure)
+                self.assertEqual(len(engine.calls), 1)
+
+    def probe(self, discovery=None, rendered=None, **engine_options):
+        from video_downloader import support_worker
+        engine = FakeEngine(self.settings, self.url, **engine_options)
+        with patch.object(support_worker, "YtDlpEngine", lambda *args: engine):
+            return support_worker.probe_url(self.url, {}, self.settings.output_dir,
+                                            discovery=discovery or FakeDiscovery(urls=()),
+                                            rendered=rendered or FakeRendered(urls=())), engine
+
+    def test_analysis_repeats_a_refused_extraction_as_a_browser(self):
+        probe, engine = self.probe(refused_plain={"native"}, can_impersonate=True)
+        self.assertEqual((probe["status"], probe["route"]), ("found", "native"))
+        self.assertEqual(engine.modes, [False, True])
+
+    def test_refused_candidate_address_is_inspected_again_as_the_player(self):
+        # Even without impersonation: the player's request headers alone may be what the CDN wants.
+        result, engine, _ = self.refused_case(FakeDiscovery(), failures=["native", "generic"], refused_plain={FIRST})
+        self.assertEqual(result.route, "discovered")
+        self.assertEqual(engine.modes, [False, False, False, True])
+        self.assertEqual((engine.calls[-1][2]["Sec-Fetch-Dest"], engine.calls[-1][2]["Referer"]),
+                         ("empty", "https://example.test/player"))
+
+    def test_analysis_inspects_a_refused_candidate_again_as_the_player(self):
+        probe, engine = self.probe(FakeDiscovery(), failures=["native", "generic"], refused_plain={FIRST})
+        self.assertEqual((probe["status"], probe["route"]), ("found", "discovered"))
+        self.assertEqual(engine.modes, [False, False, False, True])
+        self.assertEqual(engine.calls[-1][2]["Sec-Fetch-Mode"], "cors")
+
+    def test_analysis_lets_the_hidden_browser_repeat_a_refused_address(self):
+        probe, engine = self.probe(FakeDiscovery(), FakeRendered(urls=(FIRST,)), failures=["native", "generic"],
+                                   refused={"discovered"})
+        self.assertEqual((probe["status"], probe["route"]), ("found", "rendered"))
+        self.assertEqual(engine.calls[-1][:2], ("rendered", FIRST))
+
+    def test_analysis_falls_through_after_a_refusal(self):
+        probe, engine = self.probe(FakeDiscovery(), refused={"native", "generic"})
+        self.assertEqual((probe["status"], probe["route"]), ("found", "discovered"))
+
+    def test_analysis_reports_the_refusal_when_nothing_is_found(self):
+        probe, engine = self.probe(refused={"native", "generic"}, can_impersonate=True)
+        self.assertEqual((probe["status"], probe["category"], probe["http_status"], probe["route"]),
+                         ("failed", "access", 403, "native"))
+        self.assertEqual(engine.modes, [False, True, True])
+
     def test_download_failure_preserves_partial_and_never_switches_extractors(self):
         engine = FakeEngine(self.settings, self.url, download_error=DownloadFailure("extraction", "late error"))
         partial = Path(str(engine.path) + ".part")
@@ -321,9 +480,9 @@ class PipelineTests(unittest.TestCase):
         silent = {"id": "fixture", "formats": [{"format_id": "v", "vcodec": "h264", "acodec": "none"}]}
 
         class Engine(FakeEngine):
-            def open(self, route, headers=None, cookies=()):
+            def open(self, route, headers=None, cookies=(), impersonate=False):
                 self.info = silent if len(self.calls) == 2 else {"id": "fixture"}
-                return super().open(route, headers, cookies)
+                return super().open(route, headers, cookies, impersonate)
 
         settings = replace(self.settings, audio_format="mp3")
         engine = Engine(settings, self.url, ["native", "generic"])
@@ -382,6 +541,39 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(DownloadFailure) as caught:
             self.mp3_case(["native", "generic"], info=silent, discovery=FakeDiscovery(urls=(FIRST,)))
         self.assertEqual(caught.exception.category, "no_audio")
+
+
+
+class PlayerHeaderTests(unittest.TestCase):
+    PAGE = "https://wiki.example.org/w/%ED%8E%98%EC%9D%B4%EC%A7%80"
+
+    def test_a_file_is_requested_as_a_video_element(self):
+        headers = player_headers({"url": "https://cdn.example-cdn.org/videos/original.mp4?e=1&t=x", "protocol": "https"}, self.PAGE)
+        self.assertEqual(headers, {"Accept": "*/*", "Sec-Fetch-Site": "cross-site", "Accept-Encoding": "identity;q=1, *;q=0",
+                                   "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "video"})
+        audio = player_headers({"url": "https://wiki.example.org/a.m4a", "protocol": "https", "vcodec": "none"}, self.PAGE)
+        self.assertEqual((audio["Sec-Fetch-Dest"], audio["Sec-Fetch-Site"]), ("audio", "same-origin"))
+
+    def test_a_stream_is_requested_as_a_script_player_with_the_page_origin(self):
+        page = "https://www.example.co.kr/watch/1"
+        same = player_headers({"url": "https://cdn.example.co.kr/master.m3u8", "protocol": "m3u8_native"}, page)
+        self.assertEqual((same["Sec-Fetch-Mode"], same["Sec-Fetch-Dest"], same["Sec-Fetch-Site"], same["Origin"]),
+                         ("cors", "empty", "same-site", "https://www.example.co.kr"))
+        other = player_headers({"url": "https://cdn.other.co.kr/master.m3u8", "protocol": "m3u8_native"}, page)
+        self.assertEqual(other["Sec-Fetch-Site"], "cross-site")
+        own = player_headers({"url": "https://www.example.co.kr/master.mpd", "protocol": "http_dash_segments"}, page)
+        self.assertNotIn("Origin", own)
+
+    def test_dressing_keeps_a_known_referer_and_origin(self):
+        info = {"webpage_url": self.PAGE, "formats": [
+            {"url": "https://cdn.example-cdn.org/a.mp4", "protocol": "https", "http_headers": {"Referer": "https://player.example/"}},
+            {"url": "https://cdn.example-cdn.org/a.m3u8", "protocol": "m3u8_native", "http_headers": {"Origin": "https://player.example"}},
+            {"url": "https://cdn.example-cdn.org/b.mp4", "protocol": "https", "http_headers": {"Sec-Fetch-Mode": "navigate"}}]}
+        dress_as_player(info)
+        first, second, third = (fmt["http_headers"] for fmt in info["formats"])
+        self.assertEqual((first["Referer"], first["Sec-Fetch-Dest"]), ("https://player.example/", "video"))
+        self.assertEqual((second["Origin"], second["Referer"]), ("https://player.example", self.PAGE))
+        self.assertEqual((third["Referer"], third["Sec-Fetch-Mode"]), (self.PAGE, "no-cors"))
 
 
 if __name__ == "__main__":

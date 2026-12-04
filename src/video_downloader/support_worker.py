@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 import time
 
-from .app import CANDIDATE_ROUTES, MAX_TRIED_CANDIDATES, advertises_audio, height_cap_failure, lacks_audio, over_height_cap
+from .app import (CANDIDATE_ROUTES, MAX_TRIED_CANDIDATES, advertises_audio, can_impersonate, height_cap_failure,
+                  lacks_audio, over_height_cap, refused)
 from .config import load_settings, validate_url
 from .diagnostics import safe_settings
-from .engine import YtDlpEngine
+from .engine import YtDlpEngine, media_request_headers
 from .errors import DownloadFailure
 from .discovery import PageDiscovery
 from .rendered import RenderUnavailable, RenderedDiscovery
@@ -44,14 +45,40 @@ def probe_url(url, options, directory, *, discovery=None, rendered=None, clock=t
     def failed(error, route):
         return {"status": "failed", "category": error.category, "http_status": error.http_status, "route": route}
 
+    blocks = []
+    # Addresses refused with 403: the hidden browser's own request for them is still worth one try.
+    rejected = set()
+    # Once the site refuses a plain client (403 before any transfer), present as a browser.
+    disguise = [False]
+
+    def extract(route, source, headers=None, cookies=(), media=False):
+        """Extract once, or twice when a 403 makes a browser-like retry worthwhile."""
+        while True:
+            request = headers
+            if disguise[0] and media:
+                # A media address is inspected the way the page's player requests it (see run_download).
+                request = {**media_request_headers(source, (headers or {}).get("Referer")), **(headers or {})}
+            try:
+                with engine.open(route, headers=request, cookies=cookies, impersonate=disguise[0]) as session:
+                    return session.extract(source)
+            except DownloadFailure as error:
+                if refused(error):
+                    blocks.append(failed(error, route))
+                    rejected.add(source)
+                    if not disguise[0] and (media or can_impersonate(engine)):
+                        disguise[0] = True
+                        continue
+                raise
+
     for route in ("native", "generic"):
         try:
-            with engine.open(route) as session:
-                info = session.extract(url)
+            info = extract(route, url)
             return found(info, route)
         except DownloadFailure as error:
             failure = failed(error, route)
             failures.append(failure)
+            if refused(error):
+                continue  # Nothing was transferred: later routes may still reach the media.
             if not error.can_fallback:
                 return failure
             capped = capped or over_height_cap(error, settings)
@@ -60,8 +87,7 @@ def probe_url(url, options, directory, *, discovery=None, rendered=None, clock=t
     def try_candidates(route, candidates):
         for candidate in candidates[:MAX_TRIED_CANDIDATES]:
             try:
-                with engine.open(route, headers=candidate.headers, cookies=candidate.cookies) as session:
-                    info = session.extract(candidate.url)
+                info = extract(route, candidate.url, candidate.headers, candidate.cookies, candidate.kind == "media")
                 return found(info, route, candidate.title)
             except DownloadFailure as error:
                 failures.append(failed(error, route))
@@ -91,9 +117,12 @@ def probe_url(url, options, directory, *, discovery=None, rendered=None, clock=t
         except DownloadFailure as error:
             failures.append(failed(error, "rendered"))
             candidates = []
-        result = try_candidates("rendered", [item for item in candidates if item.url not in tried])
+        result = try_candidates("rendered", [item for item in candidates if item.url not in tried - rejected])
         if result is not None:
             return result
+    if blocks and failures[-1]["category"] not in {"protected", "authentication"}:
+        # The refusal explains the outcome better than a later route that found nothing.
+        return blocks[0]
     return failures[-1] if failures else {"status": "failed", "category": "unknown"}
 
 

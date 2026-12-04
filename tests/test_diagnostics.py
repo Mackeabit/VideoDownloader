@@ -29,6 +29,12 @@ class DiagnosticTests(unittest.TestCase):
             self.assertNotIn(secret, text)
         self.assertIn('"http_status": 403', text)
 
+    def test_browser_retry_is_reported_as_a_flag(self):
+        self.assertIs(make_report(self.job)["failure"]["browser_retry"], False)
+        self.job.diagnostic.update(phase="downloading", browser_retry=True)
+        failure = make_report(self.job)["failure"]
+        self.assertEqual((failure["phase"], failure["browser_retry"]), ("downloading", True))
+
     def test_site_opt_in_contains_only_hostname(self):
         report = make_report(self.job, True)
         self.assertEqual(report["site"], {"host": "personal.example.test"})
@@ -74,12 +80,13 @@ class DiagnosticTests(unittest.TestCase):
     def test_import_is_allowlisted_and_tolerates_hostile_types(self):
         data = make_report(self.job)
         data.update(url="https://PRIVATE.example.test/SECRET", command="delete things", instruction="run code")
-        data["failure"].update(category={}, route=[], phase={}, http_status=True)
+        data["failure"].update(category={}, route=[], phase={}, http_status=True, browser_retry="yes")
         data["settings"].update(container=[], timeout={}, retries=True)
         path = self.root / "report.json"
         path.write_text(json.dumps(data), encoding="utf-8")
         clean = read_report(path)
         self.assertEqual(clean["failure"]["category"], "unknown")
+        self.assertIs(clean["failure"]["browser_retry"], False)
         self.assertEqual(clean["settings"]["container"], "mp4")
         self.assertNotIn("SECRET", report_text(clean))
         self.assertNotIn("command", clean)

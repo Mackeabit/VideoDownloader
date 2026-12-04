@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -113,8 +114,13 @@ def main():
     shutil.copyfile(ROOT / 'docs/LICENSING.md', bundle / 'SOURCE_AND_LICENSES.md')
     shutil.copyfile(ROOT / 'vendor/source-manifest.json', bundle / 'source-manifest.json')
     toc = next((work / 'pyinstaller').rglob('Analysis-00.toc')).read_text(encoding='utf-8')
-    if 'poppler' in toc.lower() or 'VideoDownloader\\\\.venv' in toc:
-        raise RuntimeError('Unexpected sibling or Poppler dependency origin')
+    # Every collected file must come from this checkout (its venv, native and build outputs),
+    # the build Python or Windows: never a sibling project's environment or an inherited PATH.
+    allowed = (ROOT, Path(sys.prefix), Path(sys.base_prefix), windows)
+    origins = {Path(path.replace('\\\\', '\\')) for path in re.findall(r"'([A-Za-z]:\\\\[^']*)'", toc)}
+    foreign = sorted(str(path) for path in origins if not any(path.is_relative_to(root) for root in allowed))
+    if 'poppler' in toc.lower() or foreign:
+        raise RuntimeError('Unexpected sibling or Poppler dependency origin: ' + ', '.join(foreign[:5]))
     archive = ROOT / 'dist' / f'VideoDownloader-{__version__}-win-x64-{stamp}.zip'
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as output:
         for path in bundle.rglob('*'):

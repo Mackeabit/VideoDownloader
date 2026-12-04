@@ -9,9 +9,66 @@ import os
 from pathlib import Path
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from .errors import DownloadFailure, engine_failure, redact
 from .runtime import tool, command
+
+
+# Second-level labels under a two-letter country domain (example.co.kr): the site is three labels.
+_SECOND_LEVEL = {"ac", "co", "ed", "go", "ne", "or", "pe", "re", "com", "edu", "gov", "mil", "net", "org"}
+
+
+def _site(host):
+    """Approximate registrable domain, enough to tell a same-site CDN from a cross-site one."""
+    labels = (host or "").lower().rstrip(".").split(".")
+    keep = 3 if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL else 2
+    return ".".join(labels[-keep:])
+
+
+def player_headers(fmt, page):
+    """Headers a browser's player sends when `page` loads this format.
+
+    A <video> element fetches a file as no-cors "video"; script players (HLS/DASH) fetch
+    manifests and segments as cors "empty" with the page's Origin. Sites that hide their
+    media serve these requests and refuse direct downloads (navigate/"document")."""
+    media, origin = urlsplit(fmt.get("url") or ""), urlsplit(page or "")
+    if (media.scheme, media.netloc) == (origin.scheme, origin.netloc):
+        site = "same-origin"
+    else:
+        site = "same-site" if _site(media.hostname) == _site(origin.hostname) else "cross-site"
+    headers = {"Accept": "*/*", "Sec-Fetch-Site": site}
+    if fmt.get("protocol") in {"http", "https"}:
+        headers.update({"Accept-Encoding": "identity;q=1, *;q=0", "Sec-Fetch-Mode": "no-cors",
+                        "Sec-Fetch-Dest": "audio" if fmt.get("vcodec") == "none" else "video"})
+    else:
+        headers.update({"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
+        if site != "same-origin" and origin.scheme in {"http", "https"}:
+            headers["Origin"] = f"{origin.scheme}://{origin.netloc}"
+    return headers
+
+
+def media_request_headers(url, page):
+    """Player headers for a media address requested directly, as yt-dlp does while inspecting it."""
+    path = urlsplit(url).path.lower()
+    protocol = "m3u8_native" if path.endswith((".m3u8", ".mpd")) else urlsplit(url).scheme
+    return player_headers({"url": url, "protocol": protocol}, page)
+
+
+def dress_as_player(info):
+    """Give every format the player's request headers; a Referer or Origin already known is kept."""
+    from yt_dlp.utils.networking import HTTPHeaderDict
+    page = info.get("webpage_url") or info.get("original_url")
+    for fmt in info.get("formats") or ():
+        if not isinstance(fmt, dict):
+            continue
+        headers = HTTPHeaderDict(fmt.get("http_headers") or {})
+        for name, value in player_headers(fmt, page).items():
+            if name != "Origin" or not headers.get("Origin"):
+                headers[name] = value
+        if page and not headers.get("Referer"):
+            headers["Referer"] = page
+        fmt["http_headers"] = headers
 
 
 @dataclass(frozen=True)
@@ -176,10 +233,18 @@ class SafeLogger:
 
 
 class EngineSession:
-    def __init__(self, ydl, generic, output_dir):
+    def __init__(self, ydl, generic, output_dir, received=None, browser=False):
         self.ydl = ydl
         self.generic = generic
         self.output_dir = output_dir.resolve()
+        self._received = received if received is not None else [0]
+        # After a refusal the media is requested the way the page's player requests it.
+        self.browser = browser
+
+    @property
+    def received(self):
+        """Media bytes the engine reported for this session, including resumed ones."""
+        return self._received[0]
 
     def extract(self, url):
         from yt_dlp.utils import DownloadError
@@ -197,6 +262,8 @@ class EngineSession:
         from yt_dlp.utils import DownloadError
         completed = []
         self.ydl.add_post_hook(completed.append)
+        if self.browser:
+            dress_as_player(info)
         try:
             result = self.ydl.process_ie_result(info, download=True)
         except DownloadError as error:
@@ -223,9 +290,22 @@ class YtDlpEngine:
         self.settings, self.stem, self.notify = settings, stem, notify
         self.event = event or (lambda **data: None)
         self.check_cancel = check_cancel or (lambda: None)
+        self._impersonation = None
+
+    @property
+    def can_impersonate(self):
+        """Whether yt-dlp can present its requests as a browser (bundled curl_cffi)."""
+        if self._impersonation is None:
+            try:
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+                with self.YoutubeDL({"quiet": True, "no_warnings": True, "cachedir": False}) as ydl:
+                    self._impersonation = bool(ydl._impersonate_target_available(ImpersonateTarget()))
+            except Exception:  # A missing optional backend must not break ordinary extraction.
+                self._impersonation = False
+        return self._impersonation
 
     @contextmanager
-    def open(self, route, headers=None, cookies=()):
+    def open(self, route, headers=None, cookies=(), impersonate=False):
         settings = self.settings
         # HTML5/direct MP4 sources may omit dimensions entirely. Keep unknown
         # heights eligible; run_download verifies the actual file against the cap.
@@ -233,9 +313,12 @@ class YtDlpEngine:
         cap = f"[height<=?{settings.max_height}]" if settings.max_height else ""
         audio = settings.audio_format == "mp3"
         last = [0.0]
+        received = [0]
 
         def progress(data):
             self.check_cancel()
+            if type(data.get("downloaded_bytes")) is int:
+                received[0] = max(received[0], data["downloaded_bytes"])
             now = time.monotonic()
             if data.get("status") == "downloading" and now - last[0] < 0.2:
                 return
@@ -281,6 +364,10 @@ class YtDlpEngine:
             del options["merge_output_format"]
         if headers:
             options["http_headers"] = headers
+        if impersonate and self.can_impersonate:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            # Any available browser target, for the page, its API calls and the media alike.
+            options["impersonate"] = ImpersonateTarget()
         with self.YoutubeDL(options) as ydl:
             # Host-only cookies from the rendered page's private session; never a
             # Cookie header, which yt-dlp would apply to every host it visits.
@@ -290,4 +377,4 @@ class YtDlpEngine:
                     None, True, None, None, {}))
             # "discovered" lets yt-dlp choose: an embedded player page may have a
             # native extractor, and a bare manifest or file falls through to generic.
-            yield EngineSession(ydl, route == "generic", settings.output_dir)
+            yield EngineSession(ydl, route == "generic", settings.output_dir, received, browser=impersonate)

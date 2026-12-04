@@ -112,6 +112,19 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((self.controller.result['state'], self.controller.result['category']), ('failed', 'download'))
         self.controller.active = None
 
+    def test_media_request_phase_and_browser_retry_reach_the_diagnostic(self):
+        from video_downloader.diagnostics import failure_context
+        self.controller.add(['https://example.test/first'], self.options)
+        job = self.controller.jobs[0]
+        job.diagnostic = {'phase': 'starting'}
+        self.controller.active = job
+        self.addCleanup(setattr, self.controller, 'active', None)
+        for event in ({'type': 'mode', 'browser': True},
+                      {'type': 'phase', 'phase': 'downloading', 'route': 'native', 'detail': 'fixture'}):
+            self.controller._event(event)
+        context = failure_context(job)
+        self.assertEqual((context['phase'], context['route'], context['browser_retry']), ('downloading', 'native', True))
+
     def test_cancel_waiting_job_never_spawns_process(self):
         self.controller.add(['https://example.test/first'], self.options)
         self.controller.cancel({self.controller.jobs[0].id})
