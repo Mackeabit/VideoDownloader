@@ -47,7 +47,7 @@ class IntakeStore:
                     raise ValueError("Invalid inbox entry")
                 identities.add(entry.id)
                 if entry.status == "analyzing":
-                    entry = replace(entry, status="cancelled", reason="이전 분석이 중단됐습니다. 선택 재분석을 눌러 주세요.")
+                    entry = replace(entry, status="cancelled", reason="이전 분석이 중단됐습니다. 다시 분석을 눌러 주세요.")
                 self.entries.append(entry)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise CorruptState(self.path, "저장된 분석 결과(analysis.json)를 읽을 수 없습니다.") from None
@@ -82,9 +82,33 @@ class IntakeStore:
         self.commit([e for e in self.entries if e.id not in identities])
 
 
+class UnreadableInbox:
+    """Stands in for an unreadable analysis.json so the download list stays usable.
+
+    Every write raises the original CorruptState; the window offers to move the file aside.
+    """
+
+    def __init__(self, error):
+        self.error, self.path, self.entries = error, error.path, []
+
+    def _refuse(self, *args, **kwargs):
+        raise self.error
+
+    commit = append = update = remove = _refuse
+
+
+def chosen_height(entry):
+    """The height cap the analysis window shows for an entry: a lower found quality, else None (best).
+
+    A cap equal to the best found height (offered as an option by 1.0.0) is the same as "best".
+    """
+    lower = sorted(set(entry.heights))[:-1]
+    return entry.max_height if entry.max_height in lower else None
+
+
 def analysis_failure(result):
     if result.get("reason") == "cancelled":
-        return "cancelled", "분석을 취소했습니다. 선택 재분석으로 다시 확인할 수 있습니다."
+        return "cancelled", "분석을 취소했습니다. 다시 분석으로 확인할 수 있습니다."
     reason = result.get("reason")
     if reason == "timeout":
         return "failed", "분석 시간이 초과됐습니다. 다운로드 불가로 확정된 것은 아닙니다. 재분석해 주세요."
@@ -99,7 +123,7 @@ def analysis_failure(result):
         "filesystem": "분석용 임시 파일을 저장하지 못했습니다.",
     }
     category = result.get("category") or reason
-    text = messages.get(category, "분석을 완료하지 못했습니다. 선택 재분석으로 다시 확인해 주세요.")
+    text = messages.get(category, "분석을 완료하지 못했습니다. 다시 분석으로 확인해 주세요.")
     if category == "access":
         text = {404: "영상 페이지를 찾지 못했습니다. 주소나 삭제 여부를 확인해 주세요.",
                 429: "서버가 요청을 제한했습니다. 잠시 후 재분석해 주세요."}.get(result.get("http_status"), text)

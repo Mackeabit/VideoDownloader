@@ -1,20 +1,27 @@
-"""Asynchronous per-URL analysis, quality choice and durable failed rows."""
-from PySide6.QtCore import QItemSelectionModel, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QHBoxLayout,
-    QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+"""Sequential per-URL analysis, quality choice and durable failed rows.
+
+IntakeController owns the analysis task and the admission of analyzed entries into the
+download queue; IntakeDialog is the step between adding links and downloading them.
+"""
+from dataclasses import replace
+
+from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from .background import PROBE_TIMEOUT_MS, SupportTask
 from .config import validate_url
 from .errors import DownloadFailure
-from .intake import analysis_failure
+from .intake import analysis_failure, chosen_height
+from .rows import RowList
 
 
-STATUS = {"pending": "분석 대기", "analyzing": "분석 중", "ready": "추가 가능",
+STATUS = {"pending": "분석 대기", "analyzing": "분석 중", "ready": "받기 준비됨",
           "failed": "분석 실패", "cancelled": "분석 중단"}
 
 
-class IntakeDialog(QDialog):
-    committed = Signal(int)
+class IntakeController(QObject):
+    changed = Signal()
+    message = Signal(str)
 
     def __init__(self, store, admit, parent=None, task=None):
         super().__init__(parent)
@@ -22,159 +29,52 @@ class IntakeDialog(QDialog):
         self.task = task if task is not None else SupportTask(self)
         self.active = None
         self.todo = []
-        self.pending_done = None
-        self.rendering = False
-        self.setWindowTitle("URL 분석 · 다운로드 화질 선택")
-        self.setWindowModality(Qt.WindowModality.WindowModal)
-        screen = self.screen().availableGeometry()
-        self.resize(min(980, screen.width() - 32), min(520, screen.height() - 48))
-        self.setMinimumSize(700, 360)
-        layout = QVBoxLayout(self)
-        explanation = QLabel("확인된 화질 중에서 선택하세요. 해상도 정보가 없으면 원본으로 받습니다.\n"
-                             "분석 실패 URL과 사유는 닫거나 앱을 다시 실행해도 남습니다. 실제 저장 성공은 다운로드할 때 확인합니다.")
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        self.table = QTableWidget(0, 5)
-        self.table.setAccessibleName("URL 분석 결과와 화질 선택")
-        self.table.setHorizontalHeaderLabels(["추가", "영상 / URL", "분석 결과", "다운로드 화질", "사유 / 안내"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setColumnWidth(0, 44)
-        self.table.setColumnWidth(1, 250)
-        self.table.setColumnWidth(2, 95)
-        self.table.setColumnWidth(3, 180)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.itemChanged.connect(self.check_changed)
-        layout.addWidget(self.table, 1)
-        self.detail = QLabel("행을 선택하면 전체 사유를 확인할 수 있습니다.")
-        self.detail.setWordWrap(True)
-        self.detail.setTextFormat(Qt.TextFormat.PlainText)
-        self.detail.setAccessibleName("선택한 URL의 전체 분석 사유")
-        self.table.itemSelectionChanged.connect(self.show_reason)
-        layout.addWidget(self.detail)
-        self.message = QLabel("추가할 항목을 선택하세요.")
-        self.message.setWordWrap(True)
-        self.message.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.message)
-        actions = QHBoxLayout()
-        self.retry_button = QPushButton("선택 재분석")
-        self.retry_button.clicked.connect(self.retry_selected)
-        actions.addWidget(self.retry_button)
-        self.cancel_button = QPushButton("분석 취소")
-        self.cancel_button.clicked.connect(self.cancel_analysis)
-        actions.addWidget(self.cancel_button)
-        self.remove_button = QPushButton("선택 결과 삭제")
-        self.remove_button.clicked.connect(self.remove_selected)
-        actions.addWidget(self.remove_button)
-        actions.addStretch()
-        self.add_button = QPushButton("선택 항목 대기열에 추가")
-        self.add_button.setObjectName("primary")
-        self.add_button.clicked.connect(self.add_selected)
-        actions.addWidget(self.add_button)
-        close = QPushButton("닫기")
-        close.clicked.connect(self.reject)
-        actions.addWidget(close)
-        layout.addLayout(actions)
+        self.closing = False
+        self.last_message = ""
         self.task.finished.connect(self.completed)
-        self.refresh()
+
+    @property
+    def busy(self):
+        return self.task.running or bool(self.todo)
 
     def report(self, error):
-        self.message.setText(error.detail if isinstance(error, DownloadFailure) else str(error))
+        self.say(error.detail if isinstance(error, DownloadFailure) else str(error))
 
-    def selected_ids(self):
-        return {self.table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
-                for index in self.table.selectionModel().selectedRows()}
+    def say(self, text):
+        self.last_message = text
+        self.message.emit(text)
 
-    def refresh(self):
-        selected = self.selected_ids() if self.table.rowCount() else set()
-        self.rendering = True
-        self.table.setRowCount(len(self.store.entries))
-        for row, entry in enumerate(self.store.entries):
-            check = QTableWidgetItem()
-            check.setData(Qt.ItemDataRole.UserRole, entry.id)
-            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable |
-                           (Qt.ItemFlag.ItemIsUserCheckable if entry.status == "ready" else Qt.ItemFlag(0)))
-            check.setCheckState(Qt.CheckState.Checked if entry.status == "ready" and entry.checked else Qt.CheckState.Unchecked)
-            self.table.setItem(row, 0, check)
-            values = [entry.title + "\n" + entry.url if entry.title else entry.url,
-                      STATUS[entry.status], "", entry.reason]
-            for column, text in enumerate(values, 1):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text + "\n저장 폴더: " + entry.output_dir)
-                self.table.setItem(row, column, item)
-            self.table.removeCellWidget(row, 3)
-            if entry.status == "ready":
-                quality = QComboBox()
-                quality.setAccessibleName("영상별 다운로드 화질")
-                quality.addItem("최고 화질 (원본)" if entry.heights else "원본 (해상도 정보 없음)", None)
-                for height in sorted(set(entry.heights), reverse=True):
-                    quality.addItem(f"{height}p 이하", height)
-                quality.setCurrentIndex(max(0, quality.findData(entry.max_height)))
-                quality.currentIndexChanged.connect(lambda _, identity=entry.id, box=quality: self.choose(identity, box.currentData()))
-                self.table.setCellWidget(row, 3, quality)
-            self.table.setRowHeight(row, 64)
-            if entry.id in selected:
-                self.table.selectionModel().select(self.table.model().index(row, 0),
-                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-        self.rendering = False
-        if not selected and self.store.entries:
-            row = next((i for i, e in enumerate(self.store.entries) if e.status == "failed"), 0)
-            self.table.selectRow(row)
-        self.show_reason()
-        busy = self.task.running or bool(self.todo)
-        self.retry_button.setEnabled(not busy)
-        self.remove_button.setEnabled(not busy)
-        self.cancel_button.setEnabled(busy)
-        self.add_button.setEnabled(not busy and any(e.status == "ready" and e.checked for e in self.store.entries))
-
-    def show_reason(self):
-        if self.rendering:
-            return
-        identities = self.selected_ids()
-        entry = next((e for e in self.store.entries if e.id in identities), None)
-        self.detail.setText(f"{STATUS[entry.status]} · {entry.reason}" if entry else "행을 선택하면 전체 사유를 확인할 수 있습니다.")
-
-    def check_changed(self, item):
-        if self.rendering or item.column() != 0:
-            return
-        try:
-            self.store.update(item.data(Qt.ItemDataRole.UserRole), checked=item.checkState() == Qt.CheckState.Checked)
-        except DownloadFailure as error:
-            self.report(error)
-        self.refresh()
-
-    def choose(self, identity, height):
-        try:
-            self.store.update(identity, max_height=height)
-        except DownloadFailure as error:
-            self.report(error)
-            self.refresh()
+    def entry(self, identity):
+        return next((e for e in self.store.entries if e.id == identity), None)
 
     def analyze_pending(self):
         self.begin({e.id for e in self.store.entries if e.status == "pending"})
 
-    def retry_selected(self):
-        identities = self.selected_ids()
+    def retry(self, identities):
+        identities = {i for i in identities if i != self.active and i not in self.todo}
         if not identities:
-            self.message.setText("재분석할 행을 선택하세요. 실패한 URL도 선택할 수 있습니다.")
             return
+        try:
+            for entry in self.store.entries:
+                if entry.id in identities and entry.status != "pending":
+                    self.store.update(entry.id, status="pending", reason="분석 대기 중")
+        except DownloadFailure as error:
+            self.report(error)
         self.begin(identities)
 
     def begin(self, identities):
-        if self.task.running or self.todo or self.pending_done is not None:
+        if self.closing:
             return
-        self.todo = [e.id for e in self.store.entries if e.id in identities]
+        self.todo += [e.id for e in self.store.entries
+                      if e.id in identities and e.id != self.active and e.id not in self.todo]
         self._next()
 
     def _next(self):
-        if self.pending_done is not None or self.task.running:
+        if self.task.running or self.closing:
             return
         while self.todo:
             identity = self.todo.pop(0)
-            entry = next((e for e in self.store.entries if e.id == identity), None)
+            entry = self.entry(identity)
             if entry is None:
                 continue
             try:
@@ -188,84 +88,212 @@ class IntakeDialog(QDialog):
                     self.report(storage_error)
                 continue
             self.active = identity
-            self.refresh()
             self.task.start({"mode": "analyze", "url": entry.url}, timeout_ms=PROBE_TIMEOUT_MS)
-            self.refresh()
+            self.changed.emit()
             return
-        self.refresh()
+        self.changed.emit()
 
     def completed(self, result):
         identity, self.active = self.active, None
-        if identity:
+        if identity and self.entry(identity) is not None:
             try:
                 if result.get("status") == "found":
                     heights = sorted({h for h in result.get("heights", []) if type(h) is int and 0 < h <= 16384})
-                    previous = next(e for e in self.store.entries if e.id == identity)
+                    previous = self.entry(identity)
+                    # The best quality is preselected; a lower choice made before re-analysis is kept if still offered.
+                    choice = previous.max_height if previous.max_height in heights[:-1] else None
                     self.store.update(identity, status="ready", title=str(result.get("title") or "영상")[:160],
                         reason="확인된 화질 중 선택하세요." if heights else "해상도를 미리 확인할 수 없습니다. 원본으로 받고 저장 후 검사합니다.",
-                        heights=heights, max_height=previous.max_height if previous.max_height in heights else None)
+                        heights=heights, max_height=choice)
                 else:
                     status, reason = analysis_failure(result)
                     self.store.update(identity, status=status, reason=reason)
             except DownloadFailure as error:
                 self.todo.clear()
                 self.report(error)
-        self.refresh()
-        if self.pending_done is not None:
-            super().done(self.pending_done)
-        elif self.todo:
+        self.changed.emit()
+        if self.todo and not self.closing:
             QTimer.singleShot(0, self._next)
 
-    def cancel_analysis(self):
+    def cancel(self):
         self.todo.clear()
         if self.task.running:
             self.task.cancel()
-        self.refresh()
+        self.changed.emit()
 
-    def remove_selected(self):
+    def choose(self, identity, height):
         try:
-            self.store.remove(self.selected_ids())
+            self.store.update(identity, max_height=height)
         except DownloadFailure as error:
             self.report(error)
-        self.refresh()
+            self.changed.emit()
 
-    def add_selected(self):
-        if self.task.running or self.todo:
-            return
-        entries = [e for e in self.store.entries if e.status == "ready" and e.checked]
+    def remove(self, identities):
+        """Remove analysis rows; the row being analyzed is kept until its task ends."""
+        identities = {i for i in identities if i != self.active}
+        if not identities:
+            return 0
+        before = len(self.store.entries)
+        try:
+            self.store.remove(identities)
+        except DownloadFailure as error:
+            # The rows are still listed, so they also stay scheduled for analysis.
+            self.report(error)
+            return None
+        self.todo = [i for i in self.todo if i not in identities]
+        self.changed.emit()
+        return before - len(self.store.entries)
+
+    def admit_ids(self, identities):
+        """Add analyzed rows to the queue as one batch; failures keep every choice."""
+        # Download exactly what each row shows (a cap equal to the best height means the best).
+        entries = [replace(e, max_height=chosen_height(e))
+                   for e in self.store.entries if e.status == "ready" and e.id in identities]
         if not entries:
-            return
+            return 0
         try:
             count = self.admit(entries)
-            if count is None:
-                self.message.setText("대기열을 저장하지 못했습니다. 분석 결과와 화질 선택은 유지됩니다. 다시 추가해 주세요.")
-                return
         except DownloadFailure as error:
             self.report(error)
-            return
-        self.committed.emit(count)
+            return None
+        if count is None:
+            self.say("대기열을 저장하지 못했습니다. 분석 결과와 화질 선택은 유지됩니다. 다시 받기를 눌러 주세요.")
+            self.changed.emit()
+            return None
         try:
             self.store.remove({e.id for e in entries})
         except DownloadFailure as error:
-            self.message.setText(f"대기열에 {count}개 반영됐지만 분석 목록 정리에 실패했습니다. "
-                                 "같은 화질로 다시 추가해도 중복 다운로드는 만들지 않습니다. " + error.detail)
-            return
-        self.message.setText(f"{count}개 추가됨 · 실패한 URL은 남아 있습니다. 중복 작업은 다시 추가하지 않습니다.")
-        self.refresh()
-        if not self.store.entries:
-            self.accept()
+            self.say(f"대기열에 {count}개 반영됐지만 분석 목록 정리에 실패했습니다. "
+                     "같은 화질로 다시 받아도 중복 다운로드는 만들지 않습니다. " + error.detail)
+            self.changed.emit()
+            return count
+        if count < len(entries):
+            self.say(f"{count}개 추가 · 같은 저장 폴더와 화질로 이미 목록에 있는 {len(entries) - count}개는 건너뛰었습니다.")
+        self.changed.emit()
+        return count
 
-    def done(self, value):
+    def shutdown(self):
+        """Stop analysis for closing; unfinished rows stay pending/cancelled on disk."""
+        self.closing = True
         self.todo.clear()
-        self.pending_done = value
         if self.task.running:
             self.task.cancel()
-        else:
-            super().done(value)
 
-    def closeEvent(self, event):
-        if self.task.running:
-            self.reject()
-            event.ignore()
-        else:
-            super().closeEvent(event)
+
+class IntakeDialog(QDialog):
+    """The step between adding links and downloading: check each video, pick its quality, download.
+
+    Not modal, so the download list stays usable; links added meanwhile join this window.
+    `take(ids)` moves ready entries to the download list, which starts them at once.
+    """
+
+    def __init__(self, controller, take, parent=None):
+        super().__init__(parent)
+        self.controller, self._take = controller, take
+        self.setWindowTitle("링크 분석 · 화질 선택")
+        self.setModal(False)
+        self.setMinimumSize(560, 320)
+        self.resize(780, 460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+        head = QHBoxLayout()
+        title = QLabel("받을 화질을 고르세요")
+        title.setObjectName("dialogTitle")
+        head.addWidget(title)
+        head.addStretch()
+        self.counts = QLabel()
+        self.counts.setObjectName("muted")
+        head.addWidget(self.counts)
+        layout.addLayout(head)
+        hint = QLabel("영상마다 확인된 화질만 보여 줍니다. 받기를 누르면 다운로드 목록으로 옮겨 바로 받습니다.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.list = RowList("링크 분석 결과", selectable=False)
+        self.list.action.connect(self.row_action)
+        self.list.quality_chosen.connect(controller.choose)
+        layout.addWidget(self.list, 1)
+        self.message = QLabel()
+        self.message.setObjectName("notice")
+        self.message.setWordWrap(True)
+        self.message.hide()
+        layout.addWidget(self.message)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.cancel_button = QPushButton("분석 멈춤")
+        self.cancel_button.setObjectName("ghost")
+        self.cancel_button.setToolTip("지금 분석과 남은 분석을 멈춥니다. 링크는 목록에 남습니다.")
+        self.cancel_button.clicked.connect(controller.cancel)
+        buttons.addWidget(self.cancel_button)
+        buttons.addStretch()
+        self.close_button = QPushButton("닫기")
+        self.close_button.setToolTip("분석 결과와 고른 화질은 남습니다. 메인 화면의 분석 결과 버튼으로 다시 엽니다.")
+        self.close_button.clicked.connect(self.close)
+        buttons.addWidget(self.close_button)
+        self.admit_button = QPushButton("받기")
+        self.admit_button.setObjectName("primary")
+        self.admit_button.setMinimumWidth(120)
+        self.admit_button.clicked.connect(self.admit_all)
+        buttons.addWidget(self.admit_button)
+        # Enter must mean "download", never "stop analysis": without an explicit default,
+        # QDialog makes the first auto-default button (분석 멈춤) the Enter target.
+        self.cancel_button.setAutoDefault(False)
+        self.close_button.setAutoDefault(False)
+        self.admit_button.setDefault(True)
+        layout.addLayout(buttons)
+        controller.changed.connect(self.refresh)
+        controller.message.connect(self.show_message)
+        self.refresh()
+
+    def row(self, identity):
+        return self.list.row(("entry", identity))
+
+    def present(self):
+        self.show_message("")
+        self.refresh()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def show_message(self, text):
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+
+    def admit_all(self):
+        return self.take({e.id for e in self.controller.store.entries if e.status == "ready"})
+
+    def take(self, identities):
+        count = self._take(identities)
+        if count is not None and not self.controller.store.entries:
+            self.close()
+        return count
+
+    def row_action(self, kind, identity, name):
+        if name == "cancel":
+            self.controller.cancel()
+        elif name == "retry":
+            self.controller.retry({identity})
+        elif name == "remove":
+            self.controller.remove({identity})
+            if not self.controller.store.entries:
+                self.close()
+        elif name == "admit":
+            self.take({identity})
+
+    def refresh(self):
+        entries = self.controller.store.entries
+        self.list.sync([("entry", e.id) for e in entries])
+        busy, active = self.controller.busy, self.controller.active
+        for entry in entries:
+            self.row(entry.id).update_entry(entry, busy, live=entry.id == active)
+        # An "analyzing" row without a live task (its result could not be saved) counts as stopped.
+        waiting = sum(e.status == "pending" or (e.status == "analyzing" and e.id == active) for e in entries)
+        ready = sum(e.status == "ready" for e in entries)
+        failed = len(entries) - waiting - ready
+        parts = [f"분석 중 {waiting}" if waiting else "", f"준비됨 {ready}" if ready else "",
+                 f"실패·중단 {failed}" if failed else ""]
+        self.counts.setText("  ·  ".join(p for p in parts if p))
+        self.admit_button.setText(f"준비된 {ready}개 받기" if ready > 1 else "받기")
+        self.admit_button.setEnabled(ready > 0)
+        self.cancel_button.setVisible(busy)

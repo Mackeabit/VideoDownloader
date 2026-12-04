@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 
-from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QTimer, qVersion
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, qVersion
 from PySide6.QtGui import QFont, QFontInfo, QRawFont
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPlainTextEdit
 
@@ -21,6 +21,7 @@ from .engine import verify_media
 from .errors import DownloadFailure
 from .gui import MainWindow
 from .queue import QueueController
+from .rows import ROW_HEIGHT
 from .runtime import command, tool
 
 
@@ -151,7 +152,10 @@ def run(app, root):
         window = MainWindow(root / "state")
         window.show()
         regular = QFontInfo(app.font())
-        semibold = QFontInfo(window.findChild(QLabel, "heading").font())
+        # The SemiBold face is used by dialog titles (the main window has no in-page heading).
+        title = window.intake_dialog.findChild(QLabel, "dialogTitle")
+        title.ensurePolished()
+        semibold = QFontInfo(title.font())
         assert regular.family() == semibold.family() == "Pretendard"
         assert regular.weight() == QFont.Weight.Normal
         assert semibold.weight() == QFont.Weight.DemiBold and semibold.styleName() == "SemiBold"
@@ -220,75 +224,107 @@ def run(app, root):
             raise AssertionError("Invalid URL accepted")
         except DownloadFailure:
             assert len(controller.jobs) == 0
-        window.destination.setText(str(root / "저장 영상"))
-        assert not hasattr(window, "quality"), "Main quality selector must be removed"
+        # Its own folder: the real download below must not collide with the later "저장 영상" fixtures.
+        window.destination.set_path(str(root / "분석 후 받기"))
+        # Analysis window: each video offers only the qualities found for it; 받기 moves it to the
+        # download list, which normally starts it at once (held back for the first admissions).
+        window.start_after_admission = False
         window.urls.setPlainText("\n".join(base + path for path in ("/fast.html", "/unknown-height.html", "/recover.html")))
         window.add_button.click()
-        intake = window.intake_dialog
-        assert intake is not None and not controller.jobs
+        intake = window.intake
+        dialog = window.intake_dialog
+        assert intake.busy and dialog.isVisible() and not controller.jobs and not window.urls.toPlainText()
+        assert window.order == [], "Analysis rows must stay out of the download list"
 
-        def wait_analysis(dialog):
+        def wait_analysis():
             analysis_loop = QEventLoop()
             poll = QTimer()
             deadline = time.monotonic() + 35
             def inspect():
-                if (not dialog.task.running and not dialog.todo and
-                        all(e.status not in {"pending", "analyzing"} for e in dialog.store.entries)):
+                if (not intake.task.running and not intake.todo and
+                        all(e.status not in {"pending", "analyzing"} for e in intake.store.entries)):
                     analysis_loop.quit()
                 elif time.monotonic() > deadline:
-                    dialog.cancel_analysis()
+                    intake.cancel()
                     analysis_loop.quit()
             poll.timeout.connect(inspect)
             poll.start(20)
             analysis_loop.exec()
             poll.stop()
             assert time.monotonic() < deadline, "Preflight timeout"
-        wait_analysis(intake)
-        assert [e.status for e in intake.store.entries] == ["ready", "ready", "failed"]
-        known = intake.table.cellWidget(0, 3)
-        assert known.findData(360) >= 0
-        known.setCurrentIndex(known.findData(360))
-        unknown = intake.table.cellWidget(1, 3)
-        assert unknown.count() == 1 and unknown.currentData() is None
-        assert "404" in intake.store.entries[2].reason
-        intake.grab().save(str(root / "intake.png"))
+        wait_analysis()
+        entries = intake.store.entries
+        assert [e.status for e in entries] == ["ready", "ready", "failed"]
+        known = dialog.row(entries[0].id).quality
+        assert [known.itemText(i) for i in range(known.count())] == ["최고 화질 (360p)"] and known.currentData() is None
+        unknown = dialog.row(entries[1].id).quality
+        assert [unknown.itemText(i) for i in range(unknown.count())] == ["원본 (해상도 정보 없음)"]
+        assert "404" in entries[2].reason
+        assert dialog.admit_button.isEnabled() and set(dialog.row(entries[2].id).buttons) == {"retry", "remove"}
+        dialog.grab().save(str(root / "intake.png"))
         queue_target = controller.root / "queue.json"
         queue_target.mkdir()
         entered = intake.store.path.read_bytes()
-        intake.add_button.click()
+        dialog.admit_button.click()
         assert not controller.jobs and controller.process is None
         assert not (controller.root / "jobs").exists()
         assert intake.store.path.read_bytes() == entered
-        assert "저장하지 못" in intake.message.text()
+        assert "저장하지 못" in intake.last_message and "저장하지 못" in window.statusBar().currentMessage()
+        assert dialog.isVisible() and "저장하지 못" in dialog.message.text()
         result["queue_save_failure"] = {"input_preserved": True, "no_job_or_worker": True,
                                        "error_visible": True, "preserved_in": "analysis.json"}
         queue_target.rmdir()
-        intake.add_button.click()
-        assert [j.settings["max_height"] for j in controller.jobs] == [360, None]
+        dialog.admit_button.click()
+        assert [j.settings["max_height"] for j in controller.jobs] == [None, None]
         assert len(intake.store.entries) == 1 and intake.store.entries[0].status == "failed"
+        assert dialog.isVisible(), "The failed link must stay in the analysis window"
         result["queue_save_failure"]["retry_persisted"] = len(
             json.loads(queue_target.read_text(encoding="utf-8"))["jobs"]) == 2
         from .intake import IntakeStore
         assert "404" in IntakeStore(intake.store.path).entries[0].reason
-        intake.reject()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        window.analysis_button.click()
-        intake = window.intake_dialog
-        assert intake is not None and len(intake.store.entries) == 1
         recovered[0] = True
-        intake.table.selectRow(0)
-        intake.retry_button.click()
-        wait_analysis(intake)
+        # The held jobs leave first, so the real admission below owns the only worker.
+        assert controller.remove_selected({j.id for j in controller.jobs}) == 2
+        failed_entry = intake.store.entries[0]
+        dialog.row(failed_entry.id).button("retry").click()
+        wait_analysis()
         assert intake.store.entries[0].status == "ready"
-        intake.add_button.click()
-        assert len(controller.jobs) == 3 and not window._analysis_store().entries
-        assert not controller.running and controller.active is None
-        result["intake"] = {"main_quality_removed": True, "known_height_choice": 360,
+        # Real path: 받기 while another link is still being analyzed starts exactly one download worker.
+        window.start_after_admission = True
+        window.urls.setPlainText(base + "/fast.html")
+        window.add_button.click()
+        assert intake.task.running and len(intake.store.entries) == 2
+        dialog.row(failed_entry.id).button("admit").click()
+        admitted = controller.jobs[0]
+        assert len(controller.jobs) == 1 and controller.running and controller.active is admitted
+        worker = controller.process
+        assert worker is not None
+        window.start_downloads()
+        assert controller.process is worker, "A second start must not launch another worker"
+        idle_loop = QEventLoop()
+        idle_poll = QTimer()
+        idle_deadline = time.monotonic() + 60
+        idle_poll.timeout.connect(lambda: (controller.active is None and not controller.running
+                                           and not intake.task.running or time.monotonic() > idle_deadline)
+                                  and idle_loop.quit())
+        idle_poll.start(20)
+        idle_loop.exec()
+        idle_poll.stop()
+        assert time.monotonic() < idle_deadline, "Admitted download timeout"
+        assert admitted.state == "completed", admitted.detail
+        assert hashlib.sha256(Path(admitted.path).read_bytes()).hexdigest() == expected
+        assert [j.id for j in controller.jobs] == [admitted.id]
+        still = intake.store.entries
+        assert len(still) == 1 and still[0].status == "ready" and dialog.isVisible()
+        dialog.row(still[0].id).button("remove").click()
+        assert not intake.store.entries and not dialog.isVisible()
+        result["intake"] = {"best_quality_preselected": True, "only_found_qualities_offered": True,
             "unknown_original_only": True, "partial_admission": True, "failed_reason_persisted": True,
-            "reopen_reanalysis": True, "per_job_choices_saved": True, "no_automatic_download": True}
+            "row_reanalysis": True, "window_closes_when_empty": True,
+            "admitted_while_analyzing_downloaded_once": True}
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         # Retain the separate runtime failure/cancel/resume fixture identities.
-        assert controller.remove_selected({j.id for j in controller.jobs}) == 3
+        assert controller.remove_selected({admitted.id}) == 1
         controller.add([base + path for path in ("/fast.html", "/missing.mp4", "/slow.html")],
                        {"output_dir": str(root / "저장 영상"), "max_height": 720})
         assert controller.add([base + "/fast.html"], controller.jobs[0].settings) == 0
@@ -298,20 +334,20 @@ def run(app, root):
             for _ in range(3):
                 app.processEvents()
             assert window.width() == width and window.height() == height
-            viewport = window.table.viewport().height()
-            assert viewport >= 2 * window.table.rowHeight(0)
-            result["layouts"].append({"size": [width, height], "table_viewport": viewport,
-                                      "row_height": window.table.rowHeight(0),
+            viewport = window.list.viewport().height()
+            assert viewport >= 2 * ROW_HEIGHT
+            for key in window.order[:2]:
+                for button in window.row(*key).buttons.values():
+                    corner = button.mapTo(window.list.viewport(), button.rect().bottomRight())
+                    assert window.list.viewport().rect().contains(corner), (name, button.text())
+            result["layouts"].append({"size": [width, height], "list_viewport": viewport,
+                                      "row_height": ROW_HEIGHT,
                                       "device_pixel_ratio": window.devicePixelRatioF()})
             window.grab().save(str(root / f"ui-{name}.png"))
-        window.table.selectRow(0)
-        window.details_toggle.click()
-        app.processEvents()
-        assert window.details.isVisible() and not window.composer_body.isVisible()
-        assert window.table.viewport().height() >= 2 * window.table.rowHeight(0)
-        window.composer_toggle.click()
-        assert not window.details.isVisible()
-        window.table.clearSelection()
+        window.tabs["problem"].click()
+        assert window.order == []
+        window.tabs["all"].click()
+        assert len(window.order) == 3
         window.resize(1120, 800)
         result["events"] = []
         ticks, cancelled, phase = [0], [False], ["initial"]
@@ -343,7 +379,7 @@ def run(app, root):
                 assert time.monotonic() < deadline, "Acceptance timeout"
                 if phase[0] == "initial" and controller.active and not result.get("active_removal_protected"):
                     active = controller.active
-                    window.table.selectRow(controller.jobs.index(active))
+                    window.select_jobs({active.id})
                     assert not window.remove_selected_button.isEnabled()
                     window.remove_selected_button.click()
                     assert controller.active is active and active in controller.jobs
@@ -361,11 +397,11 @@ def run(app, root):
                     partial_before = [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in parts]
                     cancelled_job = controller.jobs[2]
                     kept_ids = [j.id for j in controller.jobs[:2]]
-                    window.table.selectRow(2)
+                    window.select_jobs({cancelled_job.id})
                     assert window.remove_selected_button.isEnabled()
                     window.remove_selected_button.click()
                     assert [j.id for j in controller.jobs] == kept_ids
-                    assert not window.selected_ids() and not window.details.toPlainText()
+                    assert not window.selected_ids()
                     assert not window.remove_selected_button.isEnabled()
                     assert before[0] == (first.stat().st_mtime_ns, hashlib.sha256(first.read_bytes()).hexdigest())
                     assert partial_before == [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in parts]
@@ -377,12 +413,12 @@ def run(app, root):
                     phase[0] = "resume"
                     assert controller.add([cancelled_job.url], cancelled_job.settings) == 1
                     assert controller.jobs[2].id != cancelled_job.id
-                    window.table.selectRow(2)
-                    window.cancel_button.click()
+                    resumed = controller.jobs[2].id
+                    window.row("job", resumed).button("cancel").click()
                     assert controller.jobs[2].state == "cancelled"
-                    window.retry_button.click()
-                    assert controller.jobs[2].state == "queued"
-                    controller.start()
+                    # 이어받기 also starts the queue again (start twice: no duplicate worker).
+                    window.row("job", resumed).button("retry").click()
+                    assert controller.jobs[2].state in {"queued", "starting"} and controller.running
                     controller.start()
                 elif phase[0] == "resume" and controller.active is None and not controller.running:
                     assert [j.state for j in controller.jobs] == ["completed", "failed", "completed"]
@@ -397,13 +433,12 @@ def run(app, root):
                     completed_paths = [Path(j.path) for j in controller.jobs if j.state == "completed"]
                     file_snapshots = [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in completed_paths]
                     failed_id = controller.jobs[1].id
-                    window.table.selectRow(2)
+                    window.select_jobs({controller.jobs[2].id})
                     window.grab().save(str(root / "before-cleanup.png"))
                     assert window.clear_completed_button.isEnabled()
                     window.clear_completed_button.click()
                     assert [j.id for j in controller.jobs] == [failed_id]
-                    assert window.table.rowCount() == 1 and not window.selected_ids()
-                    assert not window.details.toPlainText()
+                    assert window.list.count() == 1 and not window.selected_ids()
                     assert not window.clear_completed_button.isEnabled()
                     assert file_snapshots == [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in completed_paths]
                     restored = QueueController(root / "state")
@@ -446,34 +481,49 @@ def run(app, root):
                                           "header_refusals_before_success": len(rendered_refused)}
                     assert controller.remove_selected({job.id}) == 1
                     controller.add([base + "/stall.mp4"], {"output_dir": str(root / "stall"), "timeout": 20, "retries": 0})
+                    # A queued successor: closing must never start it.
+                    controller.add([base + "/fast.html"], {"output_dir": str(root / "닫는 중 대기"), "retries": 0})
                     phase[0] = "stall"
                     controller.start()
                 elif phase[0] == "stall" and controller.active and controller.active.state == "extracting":
                     phase[0] = "closing"
+                    # Close while a link is also being analyzed: both workers stop, nothing new starts.
+                    window.urls.setPlainText(base + "/slow.html")
+                    window.add_button.click()
+                    assert window.intake.task.running
                     result["close_started"] = time.monotonic()
                     # Exercise the real close path during an unresponsive request.
                     window.close()
-                elif phase[0] == "closing" and controller.active is None:
-                    assert controller.jobs[-1].state == "cancelled"
+                    assert not controller.running and not window.intake_dialog.isVisible()
+                    assert not window.centralWidget().isEnabled()
+                elif phase[0] == "closing" and controller.active is None and not window.intake.task.running:
+                    assert [j.state for j in controller.jobs[-2:]] == ["cancelled", "queued"]
                     result["close_cancel_seconds"] = time.monotonic() - result.pop("close_started")
                     assert result["close_cancel_seconds"] < 8
                     result["ui_timer_ticks"] = ticks[0]
                     assert ticks[0] > 20
                     result["job_states"] = [j.state for j in controller.jobs]
+                    waiting = root / "닫는 중 대기"
+                    assert not waiting.exists() or not any(waiting.iterdir())
+                    assert controller.remove_selected({controller.jobs[-1].id}) == 1
+                    leftover = window.intake.store.entries
+                    assert len(leftover) == 1 and leftover[0].status in {"pending", "cancelled"}
+                    assert window.intake.remove({leftover[0].id}) == 1
+                    result["close_with_successor"] = {"successor_started": False, "analysis_stopped": True,
+                                                      "link_kept": leftover[0].status}
                     window.closing = False
+                    window.centralWidget().setEnabled(True)
                     window.show()
                     kept_id = controller.jobs[1].id
                     files = list((root / "저장 영상").glob("*"))
                     snapshots = [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in files]
-                    window.table.selectRow(0)
-                    window.table.selectionModel().select(window.table.model().index(2, 0),
-                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    window.select_jobs({controller.jobs[0].id, controller.jobs[2].id})
                     window.grab().save(str(root / "before-selected-delete.png"))
                     assert window.remove_selected_button.isEnabled()
                     window.remove_selected_button.click()
                     assert [j.id for j in controller.jobs] == [kept_id]
-                    assert window.table.rowCount() == 1 and not window.selected_ids()
-                    assert not window.details.toPlainText() and not window.remove_selected_button.isEnabled()
+                    assert window.list.count() == 1 and not window.selected_ids()
+                    assert not window.remove_selected_button.isEnabled()
                     assert snapshots == [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in files]
                     restored = QueueController(root / "state")
                     restored.timer.stop()
@@ -493,6 +543,7 @@ def run(app, root):
         timer.setInterval(50)
         timer.timeout.connect(tick)
         timer.start()
+        assert window.start_button.isVisible()
         window.start_button.click()
         controller.start()
         app.exec()

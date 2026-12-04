@@ -103,7 +103,7 @@ class SupportUiTests(unittest.TestCase):
         self.assertEqual(result[0]["reason"], "timeout")
         self.assertFalse(owned.exists())
 
-    def test_old_queue_loads_and_main_window_enables_support_only_for_failure(self):
+    def test_old_queue_loads_and_main_window_offers_support_only_for_failure(self):
         state = self.root / "state"
         state.mkdir()
         old = asdict(self.job)
@@ -112,12 +112,11 @@ class SupportUiTests(unittest.TestCase):
         window = MainWindow(state)
         window.controller.timer.stop()
         try:
-            window.table.selectRow(0)
-            window.show_detail()
-            self.assertTrue(window.support_button.isEnabled())
-            window.controller.jobs[0].state = "completed"
-            window.show_detail()
-            self.assertFalse(window.support_button.isEnabled())
+            job = window.controller.jobs[0]
+            self.assertIsNotNone(window.row("job", job.id).button("support"))
+            job.state = "completed"
+            window.refresh()
+            self.assertIsNone(window.row("job", job.id).button("support"))
         finally:
             window.deleteLater()
 

@@ -11,7 +11,6 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtWidgets import QApplication
 from video_downloader.errors import CorruptState, DownloadFailure, quarantine
 from video_downloader.gui import MainWindow
@@ -243,22 +242,21 @@ class CleanupGuiTests(unittest.TestCase):
 
     def test_clear_button_preserves_selected_survivor_by_id(self):
         survivor = self.window.controller.jobs[1]
-        self.window.table.selectRow(2)
-        self.window.table.selectionModel().select(self.window.table.model().index(1, 0),
-            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.window.select_jobs({self.window.controller.jobs[2].id, survivor.id})
         self.window.clear_completed_button.click()
         self.assertEqual(self.window.controller.jobs, [survivor])
         self.assertEqual(self.window.selected_ids(), {survivor.id})
-        self.assertIn(survivor.detail, self.window.details.toPlainText())
-        self.assertEqual(self.window.table.rowCount(), 1)
+        self.assertIn(survivor.detail, self.window.row('job', survivor.id).detail.full)
+        self.assertEqual(self.window.list.count(), 1)
         self.assertFalse(self.window.clear_completed_button.isEnabled())
 
-    def test_clear_button_clears_removed_selection_and_detail(self):
-        self.window.table.selectRow(2)
-        self.assertTrue(self.window.details.toPlainText())
+    def test_clear_button_clears_removed_selection_and_row(self):
+        removed = self.window.controller.jobs[2]
+        self.window.select_jobs({removed.id})
+        self.assertIsNotNone(self.window.row('job', removed.id))
         self.window.clear_completed_button.click()
         self.assertEqual(self.window.selected_ids(), set())
-        self.assertEqual(self.window.details.toPlainText(), '')
+        self.assertIsNone(self.window.row('job', removed.id))
         self.assertIn('완료된 2개', self.window.statusBar().currentMessage())
 
     def test_remove_button_deletes_only_selected_failed_and_cancelled_rows(self):
@@ -266,28 +264,24 @@ class CleanupGuiTests(unittest.TestCase):
         first.state, survivor.state, third.state = 'failed', 'completed', 'cancelled'
         self.window.refresh()
         self.assertFalse(self.window.remove_selected_button.isEnabled())
-        self.window.table.selectRow(0)
-        self.window.table.selectionModel().select(self.window.table.model().index(2, 0),
-            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.window.select_jobs({first.id, third.id})
         self.assertTrue(self.window.remove_selected_button.isEnabled())
         self.window.remove_selected_button.click()
         self.assertEqual(self.window.controller.jobs, [survivor])
-        self.assertEqual(self.window.table.rowCount(), 1)
+        self.assertEqual(self.window.list.count(), 1)
         self.assertEqual(self.window.selected_ids(), set())
-        self.assertEqual(self.window.details.toPlainText(), '')
         self.assertFalse(self.window.remove_selected_button.isEnabled())
         self.assertTrue(self.window.clear_completed_button.isEnabled())
-        self.assertIn('선택한 2개', self.window.statusBar().currentMessage())
+        self.assertIn('2개 항목을 목록에서 지웠습니다', self.window.statusBar().currentMessage())
 
     def test_remove_button_protects_active_selection_and_enables_after_cancel(self):
         active, failed, completed = self.window.controller.jobs
         active.state = 'cancelling'
         self.window.controller.active = active
         self.window.refresh()
-        self.window.table.selectRow(0)
+        self.window.select_jobs({active.id})
         self.assertFalse(self.window.remove_selected_button.isEnabled())
-        self.window.table.selectionModel().select(self.window.table.model().index(1, 0),
-            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.window.select_jobs({active.id, failed.id})
         self.assertTrue(self.window.remove_selected_button.isEnabled())
         self.window.remove_selected_button.click()
         self.assertEqual(self.window.controller.jobs, [active, completed])
@@ -302,14 +296,15 @@ class CleanupGuiTests(unittest.TestCase):
         self.assertEqual(self.window.controller.jobs, [completed])
 
     def test_remove_button_keeps_rows_selection_and_error_when_save_fails(self):
-        self.window.table.selectRow(1)
         original = self.window.controller.jobs.copy()
+        self.window.select_jobs({original[1].id})
         self.window.controller.save()
         before = (self.root / 'queue.json').read_bytes()
         with patch.object(Path, 'replace', side_effect=PermissionError('queue locked')):
             self.window.remove_selected_button.click()
         self.assertEqual(self.window.controller.jobs, original)
         self.assertEqual((self.root / 'queue.json').read_bytes(), before)
+        self.assertEqual(self.window.list.count(), 3)
         self.assertEqual(self.window.selected_ids(), {original[1].id})
         self.assertIn('대기열 저장 실패', self.window.statusBar().currentMessage())
         self.assertTrue(self.window.remove_selected_button.isEnabled())

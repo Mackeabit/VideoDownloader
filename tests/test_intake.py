@@ -1,4 +1,4 @@
-"""Durable mixed analysis results and atomic per-URL admission."""
+"""Durable mixed analysis results, quality choices and atomic per-URL admission."""
 import json
 from pathlib import Path
 import sys
@@ -8,11 +8,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication
 from video_downloader.errors import DownloadFailure
 from video_downloader.gui import MainWindow, style
 from video_downloader.intake import IntakeStore
-from video_downloader.intake_ui import IntakeDialog
+from video_downloader.intake_ui import IntakeController
 from video_downloader.queue import QueueController
 
 
@@ -50,13 +50,15 @@ class IntakeTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.store = IntakeStore(self.root / "state/analysis.json")
         self.queue = QueueController(self.root / "state")
+        self.queue.timer.stop()
         self.task = FakeTask()
-        self.dialog = IntakeDialog(self.store, lambda entries: self.queue.add_batch([
-            (e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries]), task=self.task)
+        self.intake = IntakeController(self.store, lambda entries: self.queue.add_batch([
+            (e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries]),
+            task=self.task)
 
     def tearDown(self):
-        self.dialog.reject()
-        self.dialog.deleteLater()
+        self.intake.shutdown()
+        self.intake.deleteLater()
         self.queue.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.temp.cleanup()
@@ -67,11 +69,13 @@ class IntakeTests(unittest.TestCase):
 
     def append(self, *names):
         self.store.append(["https://example.test/" + name for name in names], str(self.root / "media"))
-        self.dialog.refresh()
+
+    def ready_ids(self):
+        return {e.id for e in self.store.entries if e.status == "ready"}
 
     def mixed(self):
         self.append("known", "unknown", "failed")
-        self.dialog.analyze_pending()
+        self.intake.analyze_pending()
         self.assertEqual(len(self.task.requests), 1)
         self.assertEqual(self.task.requests[0]["mode"], "analyze")
         self.task.finish({"status": "found", "title": "Known", "heights": [720, 480]})
@@ -83,17 +87,14 @@ class IntakeTests(unittest.TestCase):
 
     def test_mixed_results_quality_choices_atomic_admission_and_reanalysis(self):
         self.mixed()
-        known = self.dialog.table.cellWidget(0, 3)
-        self.assertIsInstance(known, QComboBox)
-        known.setCurrentIndex(known.findData(480))
-        unknown = self.dialog.table.cellWidget(1, 3)
-        self.assertEqual(unknown.count(), 1)
-        self.assertIsNone(unknown.currentData())
-        self.assertIsNone(self.dialog.table.cellWidget(2, 3))
-        self.assertIn("403", self.store.entries[2].reason)
+        known, unknown, failed = self.store.entries
+        self.assertEqual((known.status, known.heights, known.max_height), ("ready", [480, 720], None))
+        self.assertEqual((unknown.status, unknown.heights), ("ready", []))
+        self.assertIn("403", failed.reason)
+        self.intake.choose(known.id, 480)
         observed = []
-        self.queue.changed.connect(lambda: observed.append(json.loads((self.root / "state/queue.json").read_text())))
-        self.dialog.add_button.click()
+        self.queue.changed.connect(lambda: observed.append(json.loads((self.root / "state/queue.json").read_text(encoding="utf-8"))))
+        self.assertEqual(self.intake.admit_ids(self.ready_ids()), 2)
         self.assertEqual([j.settings["max_height"] for j in self.queue.jobs], [480, None])
         self.assertEqual(len(observed), 1)
         self.assertEqual(len(observed[0]["jobs"]), 2)
@@ -102,30 +103,27 @@ class IntakeTests(unittest.TestCase):
         restored = IntakeStore(self.store.path)
         self.assertEqual(restored.entries[0].url, "https://example.test/failed")
         self.assertIn("403", restored.entries[0].reason)
-        self.dialog.table.selectRow(0)
-        self.dialog.retry_button.click()
+        self.intake.retry({restored.entries[0].id})
         self.task.finish({"status": "found", "title": "Now available", "heights": [360]})
         self.assertEqual(self.store.entries[0].status, "ready")
-        self.assertTrue(self.dialog.add_button.isEnabled())
 
     def test_failed_queue_commit_retains_choices_and_retry_never_duplicates(self):
         self.mixed()
-        box = self.dialog.table.cellWidget(0, 3)
-        box.setCurrentIndex(box.findData(480))
+        self.intake.choose(self.store.entries[0].id, 480)
         before = self.store.path.read_bytes()
         with patch.object(self.queue, "save", return_value=False):
-            self.dialog.add_button.click()
+            self.assertIsNone(self.intake.admit_ids(self.ready_ids()))
         self.assertEqual(self.queue.jobs, [])
         self.assertEqual(self.store.path.read_bytes(), before)
-        self.assertIn("선택은 유지", self.dialog.message.text())
-        self.dialog.add_button.click()
+        self.assertIn("선택은 유지", self.intake.last_message)
+        self.assertEqual(self.intake.admit_ids(self.ready_ids()), 2)
         self.assertEqual(len(self.queue.jobs), 2)
         self.assertEqual(len(IntakeStore(self.store.path).entries), 1)
 
     def test_closing_cancels_active_analysis_and_preserves_every_url(self):
         self.append("first", "second")
-        self.dialog.analyze_pending()
-        self.dialog.reject()
+        self.intake.analyze_pending()
+        self.intake.shutdown()
         self.pump()
         self.assertFalse(self.task.running)
         self.assertEqual(len(self.task.requests), 1)
@@ -135,10 +133,10 @@ class IntakeTests(unittest.TestCase):
 
     def test_transient_failure_is_not_permanent_unavailability(self):
         self.append("network")
-        self.dialog.analyze_pending()
+        self.intake.analyze_pending()
         self.task.finish({"status": "error", "reason": "timeout"})
         self.assertIn("불가로 확정된 것은 아닙니다", self.store.entries[0].reason)
-        self.assertFalse(self.dialog.add_button.isEnabled())
+        self.assertEqual(self.ready_ids(), set())
 
     def test_inbox_write_failure_preserves_previous_file_and_memory(self):
         self.append("existing")
@@ -156,24 +154,27 @@ class IntakeTests(unittest.TestCase):
         self.store.path.write_text("broken", encoding="utf-8")
         with self.assertRaises(DownloadFailure):
             IntakeStore(self.store.path)
-        self.assertEqual(self.store.path.read_text(), "broken")
+        self.assertEqual(self.store.path.read_text(encoding="utf-8"), "broken")
 
-    def test_main_has_no_quality_selector_and_failed_staging_keeps_input(self):
+    def test_main_failed_staging_keeps_input_and_starts_nothing(self):
         window = MainWindow(self.root / "main")
+        window.controller.timer.stop()
         window.urls.setPlainText("https://example.test/new")
-        self.assertFalse(window.findChildren(QComboBox))
         with patch.object(Path, "replace", side_effect=PermissionError("locked")), \
-                patch("video_downloader.gui.QMessageBox.warning"):
+                patch("video_downloader.gui.QMessageBox.warning") as warning:
             window.add_button.click()
+            warning.assert_called_once()
         self.assertEqual(window.urls.toPlainText(), "https://example.test/new")
         self.assertEqual(window.controller.jobs, [])
-        self.assertIsNone(window.intake_dialog)
+        self.assertEqual(window.intake_store.entries, [])
+        self.assertFalse(window.intake.busy)
+        self.assertFalse(window.intake_dialog.isVisible())
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_invalid_url_does_not_prevent_other_rows_from_being_analyzed(self):
         self.store.append(["file:///private", "https://example.test/valid"], str(self.root / "media"))
-        self.dialog.analyze_pending()
+        self.intake.analyze_pending()
         self.assertEqual(self.store.entries[0].status, "failed")
         self.assertEqual(self.task.requests[0]["url"], "https://example.test/valid")
         self.task.finish({"status": "found", "heights": []})
@@ -189,10 +190,10 @@ class IntakeTests(unittest.TestCase):
     def test_inbox_cleanup_failure_after_commit_is_visible_and_safe_to_retry(self):
         self.mixed()
         with patch.object(self.store, "remove", side_effect=DownloadFailure("filesystem", "locked")):
-            self.dialog.add_button.click()
+            self.assertEqual(self.intake.admit_ids(self.ready_ids()), 2)
         self.assertEqual(len(self.queue.jobs), 2)
-        self.assertIn("대기열에 2개 반영", self.dialog.message.text())
-        self.dialog.add_button.click()
+        self.assertIn("대기열에 2개 반영", self.intake.last_message)
+        self.intake.admit_ids(self.ready_ids())
         self.assertEqual(len(self.queue.jobs), 2)
         self.assertEqual([e.status for e in self.store.entries], ["failed"])
 
@@ -215,14 +216,101 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(restored.entries[0].max_height, 480)
         self.assertEqual(restored.entries[2].status, "failed")
 
-    def test_unchecked_success_is_retained_alongside_failures(self):
+    def test_admitting_one_row_keeps_other_ready_rows_and_their_choice(self):
         self.mixed()
-        self.store.update(self.store.entries[0].id, checked=False, max_height=480)
-        self.dialog.refresh()
-        self.dialog.add_button.click()
+        known, unknown, _ = self.store.entries
+        self.intake.choose(known.id, 480)
+        self.assertEqual(self.intake.admit_ids({unknown.id}), 1)
         self.assertEqual([j.url for j in self.queue.jobs], ["https://example.test/unknown"])
         self.assertEqual([e.status for e in self.store.entries], ["ready", "failed"])
         self.assertEqual(IntakeStore(self.store.path).entries[0].max_height, 480)
+
+    def test_analysis_never_downloads_by_itself_and_preselects_the_best(self):
+        self.append("first")
+        self.intake.analyze_pending()
+        self.task.finish({"status": "found", "heights": [1080, 720, 480]})
+        self.assertEqual(self.queue.jobs, [])
+        self.assertEqual((self.store.entries[0].status, self.store.entries[0].max_height), ("ready", None))
+
+    def test_reanalysis_keeps_a_choice_that_is_still_offered(self):
+        self.append("first")
+        self.intake.analyze_pending()
+        self.task.finish({"status": "found", "heights": [1080, 720, 480]})
+        self.intake.choose(self.store.entries[0].id, 720)
+        self.intake.retry({self.store.entries[0].id})
+        self.task.finish({"status": "found", "heights": [1080, 720]})
+        self.assertEqual(self.store.entries[0].max_height, 720)
+        self.intake.retry({self.store.entries[0].id})
+        self.task.finish({"status": "found", "heights": [1080]})
+        self.assertIsNone(self.store.entries[0].max_height)
+
+    def test_retry_while_busy_waits_for_current_analysis(self):
+        self.append("first", "second")
+        self.intake.analyze_pending()
+        self.task.finish({"status": "failed", "category": "network"})
+        self.pump()
+        self.assertEqual(self.store.entries[0].status, "failed")
+        self.assertTrue(self.task.running)
+        self.intake.retry({self.store.entries[0].id})
+        self.assertEqual(self.store.entries[0].status, "pending")
+        self.task.finish({"status": "found", "heights": []})
+        self.pump()
+        self.assertEqual([r["url"] for r in self.task.requests],
+                         ["https://example.test/first", "https://example.test/second", "https://example.test/first"])
+
+    def test_failed_removal_keeps_the_row_scheduled(self):
+        self.append("first", "second")
+        self.intake.analyze_pending()
+        second = self.store.entries[1]
+        with patch.object(self.store, "commit", side_effect=DownloadFailure("filesystem", "locked")):
+            self.assertIsNone(self.intake.remove({second.id}))
+        self.assertIn(second.id, [e.id for e in self.store.entries])
+        self.task.finish({"status": "found", "heights": []})
+        self.pump()
+        self.assertEqual([r["url"] for r in self.task.requests],
+                         ["https://example.test/first", "https://example.test/second"])
+
+    def test_result_that_could_not_be_saved_leaves_a_row_that_can_be_retried(self):
+        from video_downloader.intake_ui import IntakeDialog
+        dialog = IntakeDialog(self.intake, self.intake.admit_ids)
+        self.append("first")
+        self.intake.analyze_pending()
+        identity = self.store.entries[0].id
+        with patch.object(self.store, "commit", side_effect=DownloadFailure("filesystem", "locked")):
+            self.task.finish({"status": "found", "heights": [720]})
+        self.assertEqual(self.store.entries[0].status, "analyzing")
+        self.assertFalse(self.intake.busy)
+        row = dialog.row(identity)
+        self.assertEqual(set(row.buttons), {"retry", "remove"})
+        self.assertIn("저장하지 못해", row.detail.full)
+        self.assertIn("실패·중단 1", dialog.counts.text())
+        row.button("retry").click()
+        self.assertTrue(self.task.running)
+        self.task.finish({"status": "found", "heights": [720]})
+        self.assertEqual(self.store.entries[0].status, "ready")
+        dialog.deleteLater()
+
+    def test_a_cap_at_the_best_height_downloads_the_best(self):
+        # 1.0.0 offered the best height itself as a cap; the analysis window shows that as "best".
+        self.append("legacy")
+        self.store.update(self.store.entries[0].id, status="ready", heights=[720, 1080], max_height=1080)
+        self.assertEqual(self.intake.admit_ids(self.ready_ids()), 1)
+        self.assertIsNone(self.queue.jobs[0].settings["max_height"])
+        # A lower choice that becomes the best after re-analysis also means "best".
+        self.append("again")
+        self.intake.analyze_pending()
+        self.task.finish({"status": "found", "heights": [1080, 720, 480]})
+        self.intake.choose(self.store.entries[0].id, 720)
+        self.intake.retry({self.store.entries[0].id})
+        self.task.finish({"status": "found", "heights": [720, 480]})
+        self.assertIsNone(self.store.entries[0].max_height)
+
+    def test_row_being_analyzed_is_not_removed(self):
+        self.append("first", "second")
+        self.intake.analyze_pending()
+        first, second = self.store.entries
+        self.assertEqual(self.intake.remove({first.id, second.id}), 1)
+        self.assertEqual([e.id for e in self.store.entries], [first.id])
 
 
 if __name__ == "__main__":

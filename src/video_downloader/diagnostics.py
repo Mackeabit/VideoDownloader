@@ -56,6 +56,9 @@ def failure_context(job):
             "process_exit": number(source.get("process_exit"), -2147483648, 4294967295)}
 
 
+GENERIC_ADVICE = ("추가 확인이 필요합니다", "현재 정보만으로 원인을 확정할 수 없습니다. 링크 재분석 또는 진단 보고서를 이용해 확인할 수 있습니다.")
+
+
 def advice(job):
     context = failure_context(job)
     status, category = context["http_status"], context["category"]
@@ -78,7 +81,7 @@ def advice(job):
         "input": ("지원하는 영상 링크인지 확인해 주세요", "HTTP(S) 단일 영상 링크를 사용하세요. 실시간 방송과 재생목록 확장은 현재 지원하지 않습니다."),
         "config": ("설정을 확인해 주세요", "저장 폴더와 화질 설정을 확인하세요. 기존 대기열 파일을 직접 삭제하지 마세요."),
     }
-    return messages.get(category, ("추가 확인이 필요합니다", "현재 정보만으로 원인을 확정할 수 없습니다. 링크 재분석 또는 진단 보고서를 이용해 확인할 수 있습니다."))
+    return messages.get(category, GENERIC_ADVICE)
 
 
 def safe_settings(source):

@@ -1,25 +1,25 @@
-"""Korean desktop UI; all engine activity is delegated to QueueController."""
+"""Korean desktop UI; downloads go through QueueController, link analysis through IntakeController."""
 import json
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QLockFile, QSignalBlocker, QSize, QStandardPaths, QTimer, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPalette
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QSize, QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QToolButton, QVBoxLayout, QWidget)
 
-from . import __version__
+from . import __version__, theme
 from .errors import CorruptState, DownloadFailure, quarantine, redact
-from .intake import IntakeStore
-from .intake_ui import IntakeDialog
+from .intake import IntakeStore, UnreadableInbox
+from .intake_ui import IntakeController, IntakeDialog
 from .queue import QueueController
+from .rows import JOB_STATES, ROW_HEIGHT, FolderPicker, RowList, UrlEdit, default_folder, duration_text, size_text
 from .runtime import data_root, fonts_root, icon_path, notices_root
 from .support_ui import SupportDialog, UpdateDialog
 
-STATES = {"queued": "대기", "starting": "시작 중", "extracting": "영상 확인 중", "downloading": "다운로드 중",
-          "processing": "병합 중", "verifying": "파일 검사 중", "completed": "완료", "failed": "실패",
-          "cancelled": "취소됨", "cancelling": "취소 중", "interrupted": "중단됨"}
+STATES = JOB_STATES
+RETRYABLE = {"failed", "cancelled", "interrupted"}
+FILTERS = [("all", "전체"), ("active", "진행 중"), ("done", "완료"), ("problem", "실패·중단")]
 
 
 def offer_quarantine(parent, error):
@@ -38,220 +38,227 @@ def offer_quarantine(parent, error):
     return True
 
 
+def describe(job):
+    """Full text for one job (details dialog and tests)."""
+    info = f"{job.title or '영상'} · {STATES.get(job.state, job.state)}\n{job.detail}"
+    if job.speed:
+        info += f"\n다운로드 속도 · {job.speed / 1048576:.1f} MB/s"
+    if job.media:
+        info += (f"\n{job.media.get('width')}×{job.media.get('height')} · {duration_text(job.media.get('duration'))} · "
+                 f"{size_text(job.media.get('size'))} · {job.media.get('container')} · "
+                 + ("영상·음성 포함" if job.media.get("audio", True) else "음성 없는 영상"))
+    info += "\n" + (job.path or job.settings.get("output_dir", "")) + "\n" + job.url
+    return info
+
+
+def category(state):
+    if state == "completed":
+        return "done"
+    return "problem" if state in RETRYABLE else "active"
+
+
 class MainWindow(QMainWindow):
     def __init__(self, root=None):
         super().__init__()
         self.setWindowTitle("영상 다운로드 · VideoDownloader")
         self.setWindowIcon(QIcon(str(icon_path())))
-        self.resize(1120, 800)
         self.setMinimumSize(760, 440)
-        self._density = None
+        self.setAcceptDrops(True)
         self.root = Path(root) if root else data_root()
-        self.controller = QueueController(self.root, self)
         self.closing = False
-        self.intake_store = None
-        self.intake_dialog = None
+        # Verification drives admission without launching download workers.
+        self.start_after_admission = True
+        self.paused_by_user = False
+        self.filter = "all"
         self.preferences = self.root / "preferences.json"
-        saved = {}
-        if self.preferences.exists():
-            try:
-                saved = json.loads(self.preferences.read_text(encoding="utf-8"))
-                if not isinstance(saved, dict):
-                    saved = {}
-            except (OSError, ValueError):
-                pass
+        saved = self._load_preferences()
+        self.controller = QueueController(self.root, self)
+        try:
+            self.intake_store = IntakeStore(self.root / "analysis.json")
+        except CorruptState as error:
+            # The download list does not depend on the analysis list; ask about the file on first use.
+            self.intake_store = UnreadableInbox(error)
+        self.intake = IntakeController(self.intake_store, self.commit_candidates, self)
+
         central = QWidget()
         central.setObjectName("workspace")
         self.setCentralWidget(central)
         layout = self.main_layout = QVBoxLayout(central)
-        self.heading_area = QWidget()
-        heading_layout = QHBoxLayout(self.heading_area)
-        heading_layout.setContentsMargins(0, 0, 0, 0)
-        mark = QLabel()
-        mark.setObjectName("appMark")
-        mark.setPixmap(self.windowIcon().pixmap(QSize(44, 44), self.devicePixelRatioF()))
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setFixedSize(44, 44)
-        heading_layout.addWidget(mark)
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        heading = QLabel("영상 다운로드")
-        heading.setObjectName("heading")
-        titles.addWidget(heading)
-        self.subtitle = QLabel("링크를 모아 두고, 원하는 폴더에 차례로 저장하세요.")
-        self.subtitle.setObjectName("muted")
-        titles.addWidget(self.subtitle)
-        heading_layout.addLayout(titles)
-        heading_layout.addStretch()
+        layout.setContentsMargins(20, 12, 20, 6)
+        layout.setSpacing(12)
+
+        # The window title bar already shows the app icon and name; this row only carries app actions.
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        top.addStretch()
         version = QLabel(f"v{__version__}")
         version.setObjectName("version")
-        heading_layout.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addWidget(self.heading_area)
+        top.addWidget(version)
+        top.addSpacing(6)
+        self.update_button = QPushButton("업데이트 확인")
+        self.update_button.setObjectName("ghost")
+        self.update_button.clicked.connect(self.show_updates)
+        top.addWidget(self.update_button)
+        self.about_button = QPushButton("정보")
+        self.about_button.setObjectName("ghost")
+        self.about_button.setToolTip("앱 정보와 라이선스")
+        self.about_button.clicked.connect(self.show_about)
+        top.addWidget(self.about_button)
+        layout.addLayout(top)
 
-        composer = QFrame()
-        composer.setObjectName("card")
-        self.composer_layout = QVBoxLayout(composer)
-        composer_header = QHBoxLayout()
-        self.composer_toggle = QToolButton()
-        self.composer_toggle.setText("링크 추가")
-        self.composer_toggle.setObjectName("sectionToggle")
-        self.composer_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.composer_toggle.setCheckable(True)
-        self.composer_toggle.setChecked(True)
-        self.composer_toggle.setArrowType(Qt.ArrowType.DownArrow)
-        self.composer_toggle.setToolTip("URL 입력과 저장 옵션을 접거나 펼칩니다.")
-        composer_header.addWidget(self.composer_toggle)
-        composer_header.addStretch()
-        self.analysis_button = QPushButton("분석 결과 / 재분석")
-        self.analysis_button.clicked.connect(self.show_analysis)
-        composer_header.addWidget(self.analysis_button)
-        self.add_button = QPushButton("대기열에 추가")
-        self.add_button.setObjectName("primary")
-        self.add_button.clicked.connect(self.add_urls)
-        composer_header.addWidget(self.add_button)
-        self.composer_layout.addLayout(composer_header)
-        self.composer_body = QWidget()
-        composer_body_layout = QVBoxLayout(self.composer_body)
-        composer_body_layout.setContentsMargins(0, 0, 0, 0)
-        composer_body_layout.setSpacing(6)
-        self.urls = QPlainTextEdit()
-        self.urls.setPlaceholderText("영상 링크를 붙여넣으세요.\n여러 링크는 한 줄에 하나씩 입력합니다.")
+        panel = QFrame()
+        panel.setObjectName("addPanel")
+        panel_layout = self.panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 12, 14, 12)
+        panel_layout.setSpacing(10)
+        entry_row = QHBoxLayout()
+        entry_row.setSpacing(8)
+        self.urls = UrlEdit()
+        self.urls.setPlaceholderText("영상 페이지 링크를 붙여넣고 Enter · 여러 개는 줄마다 하나씩 (Shift+Enter)")
         self.urls.setAccessibleName("다운로드할 영상 URL")
-        composer_body_layout.addWidget(self.urls)
+        self.urls.submitted.connect(self.add_urls)
+        entry_row.addWidget(self.urls, 1)
+        self.add_button = QPushButton("추가")
+        self.add_button.setObjectName("primary")
+        self.add_button.setMinimumWidth(84)
+        self.add_button.setToolTip("링크를 분석하고 화질을 고르는 창을 엽니다 (Enter)")
+        self.add_button.clicked.connect(self.add_urls)
+        entry_row.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignTop)
+        panel_layout.addLayout(entry_row)
         options = QHBoxLayout()
         options.setSpacing(8)
-        options.addWidget(QLabel("저장 폴더"))
-        default = str(Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)) / "VideoDownloader")
-        self.destination = QLineEdit(str(saved.get("output_dir", default)))
-        self.destination.setAccessibleName("저장 폴더")
-        options.addWidget(self.destination, 1)
-        browse = QPushButton("폴더 선택")
-        browse.clicked.connect(self.choose_folder)
-        options.addWidget(browse)
-        composer_body_layout.addLayout(options)
-        quality_help = "대기열 추가 시 URL을 분석하고 영상별 화질을 선택합니다. 실패한 URL은 ‘분석 결과 / 재분석’에 남습니다."
-        self.note = QLabel(quality_help)
-        self.note.setWordWrap(True)
-        self.note.setObjectName("muted")
-        composer_body_layout.addWidget(self.note)
-        self.composer_layout.addWidget(self.composer_body)
-        layout.addWidget(composer)
+        self.destination = FolderPicker(saved.get("output_dir") or default_folder())
+        self.destination.changed.connect(lambda _: self.save_preferences())
+        options.addWidget(self.destination)
+        options.addStretch()
+        panel_layout.addLayout(options)
+        layout.addWidget(panel)
 
-        queue_card = QFrame()
-        queue_card.setObjectName("card")
-        self.queue_layout = QVBoxLayout(queue_card)
-        queue_heading = QHBoxLayout()
-        queue_title = QLabel("다운로드 목록")
-        queue_title.setObjectName("sectionTitle")
-        queue_heading.addWidget(queue_title)
-        self.summary = QLabel()
-        self.summary.setObjectName("summary")
-        queue_heading.addWidget(self.summary)
-        queue_heading.addStretch()
-        self.activity = QLabel()
-        self.activity.setObjectName("activity")
-        queue_heading.addWidget(self.activity)
-        self.queue_layout.addLayout(queue_heading)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        header = QHBoxLayout()
+        header.setSpacing(4)
+        self.tabs = {}
+        self.tab_group = QButtonGroup(self)
+        self.tab_group.setExclusive(True)
+        for key, _ in FILTERS:
+            tab = QToolButton()
+            tab.setObjectName("tab")
+            tab.setCheckable(True)
+            tab.setChecked(key == "all")
+            tab.clicked.connect(lambda _=False, k=key: self.set_filter(k))
+            self.tab_group.addButton(tab)
+            self.tabs[key] = tab
+            header.addWidget(tab)
+        header.addStretch()
+        self.review_button = QPushButton()
+        self.review_button.setToolTip("링크 분석 결과와 화질 선택 창을 엽니다.")
+        self.review_button.clicked.connect(self.show_intake)
+        header.addWidget(self.review_button)
         self.start_button = QPushButton("다운로드 시작")
         self.start_button.setObjectName("primary")
-        self.start_button.clicked.connect(self.controller.start)
-        actions.addWidget(self.start_button)
-        self.pause_button = QPushButton("현재 항목 후 멈춤")
-        self.pause_button.clicked.connect(self.controller.pause)
-        actions.addWidget(self.pause_button)
-        actions.addStretch()
-        self.cancel_button = QPushButton("선택 취소")
-        self.cancel_button.clicked.connect(lambda: self.controller.cancel(self.selected_ids()))
-        actions.addWidget(self.cancel_button)
-        self.retry_button = QPushButton("선택 재시도 / 이어받기")
-        self.retry_button.clicked.connect(lambda: self.controller.retry(self.selected_ids()))
-        actions.addWidget(self.retry_button)
-        self.queue_layout.addLayout(actions)
-        self.table = QTableWidget(0, 6)
-        self.table.setAccessibleName("다운로드 대기열")
-        self.table.setHorizontalHeaderLabels(["영상 / 사이트", "상태", "진행률", "속도", "화질", "결과 / 안내"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.setMinimumHeight(132)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(44)
-        header = self.table.horizontalHeader()
-        header.setMinimumSectionSize(60)
-        for column, width in [(0, 210), (1, 85), (2, 125), (3, 90), (4, 90)]:
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(column, width)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self.table.itemSelectionChanged.connect(self.show_detail)
-        self.queue_layout.addWidget(self.table, 1)
-        self.empty_state = QLabel("아직 추가한 영상이 없습니다.\n위에 링크를 붙여넣고 대기열에 추가해 보세요.", self.table.viewport())
-        self.empty_state.setObjectName("emptyState")
-        self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.start_button.clicked.connect(self.start_downloads)
+        header.addWidget(self.start_button)
+        self.pause_button = QPushButton("이번 영상 후 멈춤")
+        self.pause_button.setToolTip("지금 받는 영상을 마친 뒤 멈춥니다.")
+        self.pause_button.clicked.connect(self.pause_downloads)
+        header.addWidget(self.pause_button)
+        layout.addLayout(header)
+
+        self.list = RowList("다운로드 목록")
+        self.list.action.connect(self.row_action)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.show_menu)
+        self.list.itemSelectionChanged.connect(self.update_selection_actions)
+        self.list.itemDoubleClicked.connect(self.activate)
+        layout.addWidget(self.list, 1)
+        self.empty_state = QWidget(self.list.viewport())
         self.empty_state.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.table.viewport().installEventFilter(self)
-        utilities = QHBoxLayout()
-        utilities.setSpacing(8)
-        self.clear_completed_button = QPushButton("완료 항목 정리")
-        self.clear_completed_button.setToolTip("완료된 항목만 목록에서 지웁니다. 다운로드한 영상 파일은 유지합니다.")
-        self.clear_completed_button.clicked.connect(self.clear_completed)
-        utilities.addWidget(self.clear_completed_button)
-        self.remove_selected_button = QPushButton("선택 항목 삭제")
+        empty = QVBoxLayout(self.empty_state)
+        empty.setSpacing(6)
+        empty.addStretch()
+        self.empty_icon = QLabel(theme.GLYPH["download"])
+        self.empty_icon.setObjectName("emptyIcon")
+        self.empty_icon.setFont(theme.icon_font(32))
+        self.empty_title = QLabel()
+        self.empty_title.setObjectName("emptyTitle")
+        self.empty_body = QLabel()
+        self.empty_body.setObjectName("emptyBody")
+        for label in (self.empty_icon, self.empty_title, self.empty_body):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            empty.addWidget(label)
+        empty.addStretch()
+        self.list.viewport().installEventFilter(self)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(4)
+        self.summary = QLabel()
+        self.summary.setObjectName("summary")
+        footer.addWidget(self.summary)
+        footer.addStretch()
+        self.remove_selected_button = QPushButton("선택 제거")
+        self.remove_selected_button.setObjectName("ghost")
         self.remove_selected_button.setToolTip("선택한 항목을 목록에서만 지웁니다. 영상·부분 파일은 유지하며 진행 중인 항목은 제외합니다.")
         self.remove_selected_button.clicked.connect(self.remove_selected)
-        utilities.addWidget(self.remove_selected_button)
-        self.table.itemSelectionChanged.connect(self.update_selection_actions)
-        utilities.addStretch()
-        open_button = QPushButton("저장 폴더 열기")
-        open_button.clicked.connect(self.open_folder)
-        utilities.addWidget(open_button)
-        self.details_toggle = QToolButton()
-        self.details_toggle.setText("상세 정보")
-        self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.details_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.details_toggle.setCheckable(True)
-        utilities.addWidget(self.details_toggle)
-        self.queue_layout.addLayout(utilities)
-        self.details = QPlainTextEdit()
-        self.details.setObjectName("details")
-        self.details.setReadOnly(True)
-        self.details.setAccessibleName("선택한 영상의 상세 정보")
-        self.details.setPlaceholderText("항목을 선택하면 실패 사유와 저장 결과를 확인할 수 있습니다.")
-        self.details.setFixedHeight(84)
-        self.details.hide()
-        self.queue_layout.addWidget(self.details)
-        layout.addWidget(queue_card, 1)
-        self.composer_toggle.toggled.connect(self.toggle_composer)
-        self.details_toggle.toggled.connect(self.toggle_details)
+        footer.addWidget(self.remove_selected_button)
+        self.clear_completed_button = QPushButton("완료 항목 정리")
+        self.clear_completed_button.setObjectName("ghost")
+        self.clear_completed_button.setToolTip("완료된 항목만 목록에서 지웁니다. 다운로드한 영상 파일은 유지합니다.")
+        self.clear_completed_button.clicked.connect(self.clear_completed)
+        footer.addWidget(self.clear_completed_button)
+        self.open_button = QPushButton("저장 폴더 열기")
+        self.open_button.setObjectName("ghost")
+        self.open_button.clicked.connect(self.open_folder)
+        footer.addWidget(self.open_button)
+        layout.addLayout(footer)
         self.statusBar().setSizeGripEnabled(False)
-        self.about_button = QToolButton()
-        self.about_button.setText("앱 정보 · 라이선스")
-        self.about_button.clicked.connect(self.show_about)
-        self.support_button = QToolButton()
-        self.support_button.setText("문제 해결")
-        self.support_button.clicked.connect(self.show_support)
-        self.statusBar().addPermanentWidget(self.support_button)
-        self.update_button = QToolButton()
-        self.update_button.setText("업데이트 확인")
-        self.update_button.clicked.connect(self.show_updates)
-        self.statusBar().addPermanentWidget(self.update_button)
-        self.statusBar().addPermanentWidget(self.about_button)
-        self.statusBar().showMessage("완료 파일과 부분 파일은 보존됩니다. 로그인·DRM·재생목록은 지원하지 않습니다.")
+
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.urls.setFocus)
+        QShortcut(QKeySequence.StandardKey.Paste, self, activated=self.paste_link)
+        remove = QShortcut(QKeySequence.StandardKey.Delete, self.list, activated=self.remove_selected)
+        remove.setContext(Qt.ShortcutContext.WidgetShortcut)
         self.controller.changed.connect(self.refresh)
         self.controller.problem.connect(self.statusBar().showMessage)
+        self.intake.changed.connect(self.refresh)
+        self.intake.message.connect(lambda text: self.statusBar().showMessage(text, 12000))
+        self.intake_dialog = IntakeDialog(self.intake, self.admit_entries, self)
         screen = self.screen().availableGeometry()
         self.resize(min(1120, screen.width() - 32), min(800, screen.height() - 48))
-        self._update_density()
         self.refresh()
         self.urls.setFocus()
+        if any(e.status == "pending" for e in self.intake_store.entries):
+            QTimer.singleShot(0, self.intake.analyze_pending)
+        if self.intake_store.entries:
+            self.statusBar().showMessage(f"이전에 추가한 링크 {len(self.intake_store.entries)}개가 남아 있습니다. "
+                                         "분석 결과에서 화질을 고르고 받으세요.", 12000)
+        elif isinstance(self.intake_store, UnreadableInbox):
+            self.statusBar().showMessage("저장된 분석 결과(analysis.json)를 읽을 수 없습니다. "
+                                         "다운로드 목록은 그대로 쓸 수 있고, 링크를 추가할 때 정리 방법을 묻습니다.")
 
-    def show_support(self):
-        selected = self.selected_ids()
-        job = next((job for job in self.controller.jobs if job.id in selected), None)
+    # Preferences -------------------------------------------------------------------
+    def _load_preferences(self):
+        try:
+            saved = json.loads(self.preferences.read_text(encoding="utf-8")) if self.preferences.exists() else {}
+        except (OSError, ValueError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if not isinstance(saved.get("output_dir"), str):
+            saved.pop("output_dir", None)
+        return saved
+
+    def save_preferences(self):
+        options = {"output_dir": self.destination.path().strip()}
+        try:
+            self.preferences.write_text(json.dumps(options, ensure_ascii=False), encoding="utf-8")
+        except OSError as error:
+            self.statusBar().showMessage("기본 설정 저장 실패: " + redact(error))
+            return False
+        return True
+
+    # Dialogs -----------------------------------------------------------------------
+    def show_support(self, job=None):
+        if job is None:
+            job = next((j for j in self.controller.jobs if j.id in self.selected_ids() and j.state in RETRYABLE), None)
         if job is None:
             return
         dialog = SupportDialog(job, self)
@@ -268,14 +275,31 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("앱 정보 · 라이선스")
         dialog.resize(640, 480)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(f"VideoDownloader {__version__}\n한국어 영상 다운로드 · Windows x64"))
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+        head = QHBoxLayout()
+        mark = QLabel()
+        mark.setPixmap(self.windowIcon().pixmap(QSize(40, 40), self.devicePixelRatioF()))
+        head.addWidget(mark)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        name = QLabel(f"VideoDownloader {__version__}")
+        name.setObjectName("dialogTitle")
+        names.addWidget(name)
+        platform = QLabel("한국어 영상 다운로드 · Windows x64")
+        platform.setObjectName("muted")
+        names.addWidget(platform)
+        head.addLayout(names, 1)
+        layout.addLayout(head)
         description = QLabel("Copyright (C) 2026 Mackeabit. GNU GPL 3.0 이상(GPL-3.0-or-later)으로 배포하는 자유 소프트웨어이며, "
                              "법이 허용하는 범위에서 어떠한 보증도 없습니다.\n"
                              "소스: https://github.com/Mackeabit/VideoDownloader\n"
                              "포함된 외부 구성요소에는 각자의 라이선스가 적용됩니다. 대응 소스는 같은 릴리스에서 받을 수 있습니다.")
         description.setWordWrap(True)
+        description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(description)
         text = QPlainTextEdit()
+        text.setObjectName("report")
         text.setReadOnly(True)
         text.setAccessibleName("라이선스 고지")
         root = notices_root()
@@ -296,233 +320,332 @@ class MainWindow(QMainWindow):
         buttons.addWidget(licenses)
         buttons.addStretch()
         close = QPushButton("닫기")
+        close.setObjectName("primary")
         close.clicked.connect(dialog.accept)
         buttons.addWidget(close)
         layout.addLayout(buttons)
         dialog.exec()
         dialog.deleteLater()
 
-    def toggle_composer(self, expanded):
-        if expanded and self.height() < 700:
-            self.details_toggle.setChecked(False)
-        self.composer_body.setVisible(expanded)
-        self.composer_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+    def show_info(self, identity):
+        job = self.job(identity)
+        text = describe(job) if job else ""
+        if text:
+            box = QMessageBox(QMessageBox.Icon.NoIcon, "항목 정보", "", QMessageBox.StandardButton.Close, self)
+            # Titles come from web pages: never let one be read as rich text.
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(text)
+            box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            box.exec()
+            box.deleteLater()
 
-    def toggle_details(self, expanded):
-        if expanded and self.height() < 700:
-            self.composer_toggle.setChecked(False)
-        self.details.setVisible(expanded)
-        self.details_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
-
-    def _update_density(self):
-        density = (self.height() < 700, self.height() < 560, self.width() < 900)
-        if density == self._density:
+    # Adding links ------------------------------------------------------------------
+    def add_urls(self):
+        urls = [line.strip() for line in self.urls.toPlainText().splitlines() if line.strip()]
+        if not urls:
+            self.statusBar().showMessage("영상 페이지 링크를 입력하세요.", 5000)
+            self.urls.setFocus()
             return
-        self._density = density
-        compact, short, narrow = density
-        margin = 8 if compact else 22
-        self.main_layout.setContentsMargins(margin, margin, margin, margin)
-        self.main_layout.setSpacing(6 if compact else 16)
-        for layout in (self.composer_layout, self.queue_layout):
-            padding = 8 if compact else 16
-            layout.setContentsMargins(padding, padding, padding, padding)
-            layout.setSpacing(6 if compact else 12)
-        self.heading_area.setVisible(not short)
-        self.subtitle.setVisible(not compact)
-        self.note.setVisible(not compact)
-        self.urls.setFixedHeight(48 if compact else 80)
-        self.table.setColumnHidden(3, narrow)
-        if compact and self.details_toggle.isChecked():
-            self.composer_toggle.setChecked(False)
+        if isinstance(self.intake_store, UnreadableInbox) and not self.recover_inbox():
+            return
+        try:
+            folder = self.destination.path().strip()
+            if not folder:
+                raise DownloadFailure("input", "저장 폴더를 선택해 주세요.")
+            self.intake_store.append(urls, str(Path(folder).expanduser().resolve()))
+        except (DownloadFailure, OSError) as error:
+            QMessageBox.warning(self, "입력을 확인해 주세요", redact(error))
+            return
+        self.urls.clear()
+        self.intake.analyze_pending()
+        self.refresh()
+        self.show_intake()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if hasattr(self, "details_toggle"):
-            self._update_density()
+    def recover_inbox(self):
+        """Offer to move an unreadable analysis.json aside; True when links can be added again."""
+        try:
+            if not offer_quarantine(self, self.intake_store.error):
+                return False
+            store = IntakeStore(self.root / "analysis.json")
+        except DownloadFailure as error:
+            QMessageBox.warning(self, "분석 목록을 열 수 없습니다", error.detail)
+            return False
+        self.intake_store = self.intake.store = store
+        self.statusBar().clearMessage()
+        return True
 
-    def eventFilter(self, watched, event):
-        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
-            self.empty_state.setGeometry(self.table.viewport().rect())
-        return super().eventFilter(watched, event)
+    def show_intake(self):
+        self.intake_dialog.present()
+
+    def paste_link(self):
+        text = QApplication.clipboard().text().strip()
+        if text:
+            existing = self.urls.toPlainText().strip()
+            self.urls.setPlainText((existing + "\n" if existing else "") + text)
+            self.urls.moveCursor(QTextCursor.MoveOperation.End)
+        self.urls.setFocus()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        data = event.mimeData()
+        links = [u.toString() for u in data.urls() if u.scheme() in {"http", "https"}] if data.hasUrls() else []
+        if not links and data.hasText():
+            links = [line.strip() for line in data.text().splitlines() if line.strip()]
+        if links:
+            existing = self.urls.toPlainText().strip()
+            self.urls.setPlainText("\n".join(([existing] if existing else []) + links))
+            event.acceptProposedAction()
+            self.add_urls()
+
+    def commit_candidates(self, entries):
+        count = self.controller.add_batch([(e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries])
+        if count is None:
+            return None
+        message = f"{count}개 추가됨 · 같은 저장 폴더와 화질의 중복 항목은 건너뜁니다."
+        if not self.save_preferences():
+            message = f"{count}개 추가됨 · 기본 설정 저장 실패"
+        self.statusBar().showMessage(message, 8000)
+        if count and self.start_after_admission and not self.controller.running and not self.paused_by_user:
+            self.controller.start()
+        return count
+
+    def admit_entries(self, identities):
+        """Move analyzed entries to the download list; downloading starts right away."""
+        self.paused_by_user = False
+        count = self.intake.admit_ids(identities)
+        if count and self.filter not in {"all", "active"}:
+            self.set_filter("all")
+        return count
+
+    # Queue actions -----------------------------------------------------------------
+    def start_downloads(self):
+        self.paused_by_user = False
+        self.controller.start()
+
+    def pause_downloads(self):
+        self.paused_by_user = True
+        self.controller.pause()
+        self.statusBar().showMessage("지금 받는 영상을 마치면 멈춥니다. 다운로드 시작으로 다시 이어 갑니다.", 8000)
+
+    def job(self, identity):
+        return next((j for j in self.controller.jobs if j.id == identity), None)
+
+    def row_action(self, kind, identity, name):
+        job = self.job(identity)
+        if job is None:
+            return
+        if name == "cancel":
+            self.controller.cancel({identity})
+        elif name == "retry":
+            self.paused_by_user = False
+            if self.controller.retry({identity}) and not self.controller.running:
+                self.controller.start()
+        elif name == "remove":
+            self.remove_ids({identity})
+        elif name == "support":
+            self.show_support(job)
+        elif name == "open" and job.path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(job.path))
+        elif name == "folder":
+            self.open_folder(job)
+
+    def activate(self, item):
+        _, identity = item.data(Qt.ItemDataRole.UserRole)
+        job = self.job(identity)
+        if job and job.state == "completed":
+            self.row_action("job", identity, "open")
+        else:
+            self.show_info(identity)
+
+    @property
+    def order(self):
+        return self.list.order
 
     def selected_ids(self):
-        return {index.data(Qt.ItemDataRole.UserRole) for index in self.table.selectionModel().selectedRows()}
+        return {identity for _, identity in self.list.keys()}
+
+    def select_jobs(self, identities):
+        self.list.select({("job", identity) for identity in identities})
+
+    def row(self, kind, identity):
+        return self.list.row((kind, identity))
+
+    def removable(self, job):
+        return job is not self.controller.active
+
+    def update_selection_actions(self):
+        jobs = self.selected_ids()
+        self.remove_selected_button.setEnabled(any(j.id in jobs and self.removable(j) for j in self.controller.jobs))
+
+    def remove_ids(self, jobs):
+        active = self.controller.active
+        skipped_active = active is not None and active.id in jobs
+        count = self.controller.remove_selected(jobs) if jobs else 0
+        if count:
+            message = f"{count}개 항목을 목록에서 지웠습니다. 영상·부분 파일은 그대로 유지됩니다."
+            if skipped_active:
+                message += " 진행 중인 항목은 남겨 두었습니다."
+            self.statusBar().showMessage(message, 8000)
+
+    def remove_selected(self):
+        self.remove_ids(self.selected_ids())
 
     def clear_completed(self):
         count = self.controller.clear_completed()
         if count is not None:
             self.statusBar().showMessage(f"완료된 {count}개 항목을 목록에서 정리했습니다. 영상 파일은 그대로 유지됩니다.", 8000)
 
-    def update_selection_actions(self):
-        ids = self.selected_ids()
-        self.remove_selected_button.setEnabled(any(j.id in ids and j is not self.controller.active for j in self.controller.jobs))
+    def cancel_selected(self):
+        self.controller.cancel(self.selected_ids())
 
-    def remove_selected(self):
-        ids = self.selected_ids()
-        active = self.controller.active
-        skipped_active = active is not None and active.id in ids
-        count = self.controller.remove_selected(ids)
-        if count is not None:
-            message = f"선택한 {count}개 항목을 목록에서 삭제했습니다. 영상·부분 파일은 그대로 유지됩니다."
-            if skipped_active:
-                message += " 진행 중인 항목은 남겨 두었습니다."
-            self.statusBar().showMessage(message, 8000)
+    def retry_selected(self):
+        self.paused_by_user = False
+        if self.controller.retry(self.selected_ids()) and not self.controller.running:
+            self.controller.start()
 
-    def choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "저장 폴더 선택", self.destination.text())
-        if folder:
-            self.destination.setText(folder)
-
-    def add_urls(self):
-        urls = [line.strip() for line in self.urls.toPlainText().splitlines() if line.strip()]
-        if not urls:
-            self.show_analysis()
+    def show_menu(self, position):
+        item = self.list.itemAt(position)
+        if item is None:
             return
+        if not item.isSelected():
+            self.list.clearSelection()
+            item.setSelected(True)
+        _, identity = item.data(Qt.ItemDataRole.UserRole)
+        jobs = [j for j in self.controller.jobs if j.id in self.selected_ids()]
+        single = self.job(identity)
+        menu = QMenu(self)
+        open_file = menu.addAction("열기", lambda: self.row_action("job", identity, "open"))
+        open_file.setEnabled(bool(single and single.state == "completed" and single.path))
+        menu.addAction("폴더 열기", lambda: self.open_folder(single))
+        menu.addSeparator()
+        retry = menu.addAction("다시 시도 · 이어받기", self.retry_selected)
+        retry.setEnabled(any(j.state in RETRYABLE and j is not self.controller.active for j in jobs))
+        cancel = menu.addAction("취소", self.cancel_selected)
+        cancel.setEnabled(any(j.state == "queued" or (j is self.controller.active and j.state != "cancelling")
+                              for j in jobs))
+        support = menu.addAction("문제 해결", lambda: self.show_support(single))
+        support.setEnabled(bool(single and single.state in RETRYABLE))
+        menu.addSeparator()
+        url = single.url if single else ""
+        menu.addAction("링크 복사", lambda: QApplication.clipboard().setText(url))
+        menu.addAction("정보 보기", lambda: self.show_info(identity))
+        menu.addSeparator()
+        remove = menu.addAction("목록에서 제거", self.remove_selected)
+        remove.setEnabled(self.remove_selected_button.isEnabled())
         try:
-            if not self.destination.text().strip():
-                raise DownloadFailure("input", "저장 폴더를 선택해 주세요.")
-            store = self._analysis_store()
-            store.append(urls, str(Path(self.destination.text().strip()).expanduser().resolve()))
-        except (DownloadFailure, OSError) as error:
-            QMessageBox.warning(self, "입력을 확인해 주세요", redact(error))
-            return
-        self.urls.clear()
-        self.show_analysis()
+            menu.exec(self.list.viewport().mapToGlobal(position))
+        finally:
+            # A menu per right-click: drop it with its callbacks instead of keeping it under the window.
+            menu.deleteLater()
 
-    def _analysis_store(self):
-        if self.intake_store is None:
-            try:
-                self.intake_store = IntakeStore(self.root / "analysis.json")
-            except CorruptState as error:
-                if not offer_quarantine(self, error):
-                    raise
-                self.intake_store = IntakeStore(self.root / "analysis.json")
-        return self.intake_store
+    def open_folder(self, job=None):
+        if job is None or job is False:
+            ids = self.selected_ids()
+            job = next((j for j in self.controller.jobs if j.id in ids), None)
+        path = Path(job.path).parent if job and job.path else Path(job.settings["output_dir"] if job else self.destination.path())
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def show_analysis(self):
-        try:
-            store = self._analysis_store()
-        except DownloadFailure as error:
-            QMessageBox.warning(self, "분석 결과 확인 실패", error.detail)
-            return
-        if not store.entries:
-            self.statusBar().showMessage("추가할 영상 URL을 입력하세요. 저장된 분석 결과가 없습니다.", 5000)
-            return
-        if self.intake_dialog is None:
-            dialog = self.intake_dialog = IntakeDialog(store, self.commit_candidates, self)
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            dialog.finished.connect(lambda _: setattr(self, "intake_dialog", None))
-        self.intake_dialog.show()
-        self.intake_dialog.raise_()
-        self.intake_dialog.activateWindow()
-        QTimer.singleShot(0, self.intake_dialog.analyze_pending)
+    # Rendering ---------------------------------------------------------------------
+    def set_filter(self, key):
+        self.filter = key
+        self.tabs[key].setChecked(True)
+        self.refresh()
 
-    def commit_candidates(self, entries):
-        count = self.controller.add_batch([(e.url, {"output_dir": e.output_dir, "max_height": e.max_height}) for e in entries])
-        if count is None:
-            return None
-        options = {"output_dir": self.destination.text().strip()}
-        try:
-            self.preferences.write_text(json.dumps(options, ensure_ascii=False), encoding="utf-8")
-        except OSError as error:
-            self.statusBar().showMessage(f"{count}개 추가됨 · 기본 설정 저장 실패: {redact(error)}")
-            return count
-        self.statusBar().showMessage(f"{count}개 추가됨 · 같은 저장 폴더와 화질의 중복 항목은 건너뜁니다.", 8000)
-        return count
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = self.height() < 600
+        if compact != getattr(self, "_compact", None):
+            self._compact = compact
+            self.main_layout.setContentsMargins(16, 6 if compact else 12, 16, 2 if compact else 6)
+            self.main_layout.setSpacing(6 if compact else 12)
+            self.panel_layout.setContentsMargins(12, 8, 12, 8) if compact else self.panel_layout.setContentsMargins(14, 12, 14, 12)
+            self.panel_layout.setSpacing(6 if compact else 10)
+
+    def eventFilter(self, watched, event):
+        if watched is self.list.viewport() and event.type() == QEvent.Type.Resize:
+            self.empty_state.setGeometry(self.list.viewport().rect())
+        return super().eventFilter(watched, event)
 
     def refresh(self):
         jobs = self.controller.jobs
-        selected = self.selected_ids()
-        blocker = QSignalBlocker(self.table)
-        self.table.clearSelection()
-        self.table.setRowCount(len(jobs))
-        self.empty_state.setVisible(not jobs)
-        self.empty_state.setGeometry(self.table.viewport().rect())
-        for row, job in enumerate(jobs):
-            quality = f"{job.media['width']}×{job.media['height']}" if job.media else (f"≤{job.settings['max_height']}p" if job.settings.get("max_height") else "최고")
-            from urllib.parse import urlsplit
-            values = [job.title or urlsplit(job.url).hostname, STATES.get(job.state, job.state), "", f"{job.speed / 1048576:.1f} MB/s" if job.speed else "—", quality, job.detail]
-            for column, value in enumerate(values):
-                if column == 2:
-                    bar = self.table.cellWidget(row, column)
-                    if bar is None:
-                        bar = QProgressBar()
-                        bar.setRange(0, 100)
-                        self.table.setCellWidget(row, column, bar)
-                    bar.setValue(int(job.progress))
-                    continue
-                item = self.table.item(row, column)
-                if item is None:
-                    item = QTableWidgetItem()
-                    self.table.setItem(row, column, item)
-                item.setText(value or "")
-                item.setToolTip(value or "")
-                if column in {1, 3, 4}:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if column == 1:
-                    color = {"completed": "#6ee7be", "failed": "#ff9d9d", "cancelled": "#a6b4c6",
-                             "interrupted": "#f0c674", "queued": "#b2c1d4"}.get(job.state, "#87baff")
-                    item.setForeground(QColor(color))
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, job.id)
-            if job.id in selected:
-                self.table.selectionModel().select(self.table.model().index(row, 0),
-                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-        del blocker
-        counts = {state: sum(j.state == state for j in jobs) for state in ("completed", "failed", "queued")}
-        self.activity.setText("● 다운로드 중" if self.controller.active else "● 준비됨")
-        self.summary.setText(f"전체 {len(jobs)}  ·  대기 {counts['queued']}  ·  완료 {counts['completed']}  ·  실패 {counts['failed']}")
-        self.start_button.setEnabled(not self.controller.running and bool(counts["queued"]))
-        self.pause_button.setEnabled(self.controller.running)
-        self.clear_completed_button.setEnabled(any(j.state == "completed" and j is not self.controller.active for j in jobs))
+        entries = self.intake_store.entries
+        counts = {key: 0 for key, _ in FILTERS}
+        for job in jobs:
+            counts["all"] += 1
+            counts[category(job.state)] += 1
+        for key, label in FILTERS:
+            self.tabs[key].setText(f"{label} {counts[key]}" if counts[key] or key == "all" else label)
+        visible = [("job", j.id) for j in jobs if self.filter == "all" or category(j.state) == self.filter]
+        self.list.sync(visible)
+        for _, identity in visible:
+            job = self.job(identity)
+            self.list.row(("job", identity)).update_job(job, job is self.controller.active)
+        self.empty_state.setVisible(not visible)
+        self.empty_state.setGeometry(self.list.viewport().rect())
+        if not jobs:
+            self.empty_title.setText("링크를 붙여넣어 시작하세요")
+            self.empty_body.setText("영상이 있는 페이지 주소를 위 입력칸에 넣고 Enter를 누르세요. 창에 끌어다 놓아도 됩니다.\n"
+                                    "분석이 끝나면 영상마다 확인된 화질을 골라 받습니다. "
+                                    "로그인이 필요한 영상, DRM, 재생목록은 지원하지 않습니다.")
+        else:
+            self.empty_title.setText("이 탭에 표시할 항목이 없습니다")
+            self.empty_body.setText("다른 탭을 눌러 전체 목록을 확인하세요.")
+        queued = sum(j.state == "queued" for j in jobs)
+        ready = sum(e.status == "ready" for e in entries)
+        waiting = sum(e.status in {"pending", "analyzing"} for e in entries)
+        self.review_button.setText(f"분석 결과 · 준비 {ready}" if ready else
+                                   "분석 결과 · 분석 중" if waiting else f"분석 결과 {len(entries)}")
+        self.review_button.setVisible(bool(entries))
+        running = self.controller.running
+        self.start_button.setText(f"다운로드 시작 ({queued})" if queued else "다운로드 시작")
+        self.start_button.setVisible(not running and queued > 0)
+        self.pause_button.setVisible(running)
+        self.pause_button.setEnabled(running)
+        self.start_button.setEnabled(not running and queued > 0)
+        completed = [j for j in jobs if j.state == "completed"]
+        self.clear_completed_button.setEnabled(any(j is not self.controller.active for j in completed))
+        parts = []
+        if self.controller.active is not None:
+            parts.append("받는 중")
+        elif running:
+            parts.append("준비 중")
+        if queued:
+            parts.append(f"대기 {queued}")
+        if completed:
+            total = sum((j.media or {}).get("size") or 0 for j in completed)
+            parts.append(f"완료 {len(completed)}" + (f" · {size_text(total)}" if total else ""))
+        if self.intake.busy:
+            parts.append("링크 분석 중")
+        self.summary.setText("  ·  ".join(parts) if parts else "준비됨")
         self.update_selection_actions()
-        self.show_detail()
-        if self.closing and self.controller.active is None:
+        if self.closing and self.controller.active is None and not self.intake.task.running:
             QTimer.singleShot(0, self.close)
 
-    def show_detail(self):
-        ids = self.selected_ids()
-        jobs = self.controller.jobs
-        self.cancel_button.setEnabled(any(j.id in ids and (j.state == "queued" or j is self.controller.active) for j in jobs))
-        self.retry_button.setEnabled(any(j.id in ids and j.state in {"failed", "cancelled", "interrupted"} and j is not self.controller.active for j in jobs))
-        job = next((j for j in self.controller.jobs if j.id in ids), None)
-        self.support_button.setEnabled(job is not None and job.state in {"failed", "cancelled", "interrupted"})
-        if job:
-            info = f"{job.title or '영상'} · {STATES.get(job.state, job.state)}\n{job.detail}"
-            if job.speed:
-                info += f"\n다운로드 속도 · {job.speed / 1048576:.1f} MB/s"
-            if job.media:
-                info += f"\n{job.media['duration']:.1f}초 · {job.media['size'] / 1048576:.1f} MiB · {job.media['container']} · " + ("영상·음성 포함" if job.media.get("audio", True) else "음성 없는 영상")
-            info += "\n" + (job.path or job.settings["output_dir"])
-            if self.details.toPlainText() != info:
-                self.details.setPlainText(info)
-        else:
-            self.details.clear()
-
-    def open_folder(self):
-        ids = self.selected_ids()
-        job = next((j for j in self.controller.jobs if j.id in ids), None)
-        path = Path(job.path).parent if job and job.path else Path(job.settings["output_dir"] if job else self.destination.text())
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    def row_height(self):
+        return ROW_HEIGHT
 
     def closeEvent(self, event):
-        if self.intake_dialog is not None and self.intake_dialog.task.running:
-            self.intake_dialog.reject()
-            self.closing = True
-            QTimer.singleShot(100, self.close)
+        # From the first close request nothing new may start: a download that ends while the
+        # workers stop must not launch the next one, and the analysis window cannot admit.
+        self.controller.pause()
+        self.intake.shutdown()
+        self.intake_dialog.hide()
+        if self.intake.task.running or self.controller.active:
+            if not self.closing:
+                self.closing = True
+                self.centralWidget().setEnabled(False)
+            if self.controller.active:
+                self.controller.cancel({self.controller.active.id})
+                self.statusBar().showMessage("작업을 취소한 뒤 닫습니다. 부분 파일은 보존합니다.")
+            if self.intake.task.running:
+                QTimer.singleShot(100, self.close)
             event.ignore()
             return
-        if self.intake_dialog is not None:
-            self.intake_dialog.reject()
-        self.controller.pause()
-        if self.controller.active:
-            self.closing = True
-            self.controller.cancel({self.controller.active.id})
-            self.statusBar().showMessage("작업을 취소한 뒤 닫습니다. 부분 파일은 보존합니다.")
-            event.ignore()
-        else:
-            self.controller.save()
-            event.accept()
+        self.controller.save()
+        event.accept()
 
 
 def style(app):
@@ -532,61 +655,7 @@ def style(app):
         if font_id < 0 or "Pretendard" not in QFontDatabase.applicationFontFamilies(font_id):
             raise RuntimeError("포함된 글꼴을 불러오지 못했습니다. ZIP 전체를 다시 풀어 주세요.")
     app.setFont(QFont("Pretendard", 10))
-    palette = app.palette()
-    for role, color in {
-        QPalette.ColorRole.Window: "#151f2e", QPalette.ColorRole.WindowText: "#e6edf7",
-        QPalette.ColorRole.Base: "#101a29", QPalette.ColorRole.Text: "#e6edf7",
-        QPalette.ColorRole.Button: "#233249", QPalette.ColorRole.ButtonText: "#e6edf7",
-        QPalette.ColorRole.Highlight: "#315e8c", QPalette.ColorRole.HighlightedText: "#ffffff",
-        QPalette.ColorRole.PlaceholderText: "#91a3bd",
-    }.items():
-        palette.setColor(role, QColor(color))
-    app.setPalette(palette)
-    app.setStyleSheet("""
-        QWidget { color: #e6edf7; }
-        QMainWindow, QWidget#workspace, QMessageBox { background: #0d1420; }
-        QFrame#card { background: #151f2e; border: 1px solid #2a384b; border-radius: 12px; }
-        QLabel { background: transparent; }
-        QLabel#heading { font-size: 25px; font-weight: 600; }
-        QLabel#appMark { background: transparent; }
-        QLabel#version { color: #a6b8d0; background: #192638; border: 1px solid #2d4058; border-radius: 10px; padding: 4px 10px; }
-        QLabel#muted, QLabel#summary { color: #9eafc6; font-size: 12px; }
-        QLabel#sectionTitle { color: #edf3fc; font-size: 14px; font-weight: 600; }
-        QLabel#activity { background: #18382f; color: #8de2bc; border-radius: 8px; padding: 3px 8px; font-size: 11px; }
-        QLabel#emptyState { color: #9eafc6; background: transparent; font-size: 14px; }
-        QPlainTextEdit, QLineEdit, QComboBox { background: #101a29; border: 1px solid #35465e; border-radius: 7px; padding: 6px; selection-background-color: #315e8c; }
-        QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus { border-color: #79b5ff; }
-        QComboBox { padding-right: 24px; }
-        QComboBox QAbstractItemView { background: #192638; selection-background-color: #315e8c; }
-        QPlainTextEdit#details { background: #101a29; color: #bccce0; font-size: 12px; }
-        QPushButton { background: #233249; border: 1px solid #3a4e68; border-radius: 7px; padding: 6px 10px; min-height: 18px; }
-        QPushButton:hover { background: #304562; border-color: #6884a7; }
-        QPushButton:pressed { background: #17273d; }
-        QPushButton:focus, QToolButton:focus { border-color: #91c5ff; }
-        QPushButton:disabled { color: #7d90aa; background: #192536; border-color: #2a3a50; }
-        QPushButton#primary { background: #397dd0; border-color: #629beb; color: white; font-weight: 600; }
-        QPushButton#primary:hover { background: #488ee1; }
-        QPushButton#primary:pressed { background: #2b66ae; }
-        QPushButton#primary:disabled { background: #203855; border-color: #304c6c; color: #8299b6; }
-        QToolButton { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px; color: #b5c8e1; }
-        QToolButton:hover { background: #253750; }
-        QToolButton#sectionToggle { color: #edf3fc; font-size: 14px; font-weight: 600; }
-        QTableWidget { background: #121c2a; alternate-background-color: #182435; border: 1px solid #2d3d53; border-radius: 7px; selection-background-color: #294970; selection-color: #ffffff; }
-        QTableWidget::item { padding: 0 6px; border-bottom: 1px solid #223146; }
-        QTableWidget::item:selected { background: #294970; }
-        QHeaderView { background: #1d2b40; }
-        QHeaderView::section { background: #1d2b40; color: #b6c7de; border: none; padding: 6px; font-size: 12px; }
-        QProgressBar { border: 1px solid #344961; background: #24364e; color: #eef5ff; border-radius: 5px; text-align: center; margin: 11px 8px; font-size: 11px; }
-        QProgressBar::chunk { background: #347dbe; border-radius: 4px; }
-        QStatusBar { background: #0d1420; color: #9eafc6; font-size: 11px; padding: 2px 8px; }
-        QStatusBar::item { border: none; }
-        QScrollBar:vertical { background: #121c2a; width: 12px; margin: 0; }
-        QScrollBar:horizontal { background: #121c2a; height: 12px; margin: 0; }
-        QScrollBar::handle { background: #435773; border: 3px solid #121c2a; border-radius: 5px; min-width: 24px; min-height: 24px; }
-        QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-        QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-        QToolTip { background: #233249; color: #eef5ff; border: 1px solid #597495; padding: 5px; }
-    """)
+    theme.follow_system(app)
 
 
 def main():
